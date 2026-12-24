@@ -1,8 +1,10 @@
+from datetime import datetime, timezone, timedelta
+
 import pandas as pd
 import pytest
 
-from pairsbot.config import PairConfig
-from pairsbot.live import LiveArbBot, LiveBasket, LiveSettings, flatten_symbol, load_live_settings
+from pairsbot.config import ExecutionConfig, PairConfig
+from pairsbot.live import AdaptiveMultiArbBot, LiveArbBot, LiveBasket, LiveSettings, calculate_basket_pnl, flatten_symbol, load_live_settings
 from pairsbot.research import PairModel
 
 
@@ -15,6 +17,17 @@ class FakeExchange:
 
     def set_leverage(self, *args, **kwargs):
         return None
+
+    def fetch_balance(self):
+        return {"total": {"VST": 10000.0, "USDT": 20000.0}, "free": {"VST": 9000.0, "USDT": 18000.0}}
+
+    def fetch_ohlcv(self, symbol, timeframe, limit=200):
+        end = datetime.now(timezone.utc).replace(second=0, microsecond=0) - timedelta(minutes=15)
+        index = pd.date_range(end=end, periods=limit, freq="15min", tz="UTC")
+        return [
+            [int(timestamp.timestamp() * 1000), 100.0, 101.0, 99.0, 100.0, 1000.0]
+            for timestamp in index
+        ]
 
     def fetch_positions(self, symbols=None):
         result = []
@@ -57,6 +70,8 @@ def settings(tmp_path):
         leverage=5,
         poll_seconds=20,
         state_file=tmp_path / "state.json",
+        log_file=tmp_path / "live.csv",
+        alert_file=tmp_path / "alert.txt",
     )
 
 
@@ -115,6 +130,41 @@ def test_entry_hedge_failure_flattens_first_leg(tmp_path):
     bot.enter("SHORT_A_LONG_B", model, 2.2, row, timestamp)
     assert bot.config.name not in bot.baskets
     assert exchange.positions["ETH/USDT:USDT"][1] == 0
+
+
+def test_calculate_basket_pnl():
+    item = basket()
+    item.exit_a = 90.0
+    item.exit_b = 110.0
+    item.closed_ts = item.entry_ts + 3600
+    pnl = calculate_basket_pnl(item, ExecutionConfig(taker_fee_bps=0, slippage_bps=0, funding_cost_bps_per_day=0))
+    assert pnl == pytest.approx(50.0)
+
+
+def test_non_active_basket_is_reconciled_on_next_run(tmp_path):
+    config = PairConfig(name="BTC_ETH", symbol_a="ETH/USDT", symbol_b="BTC/USDT", lookback=30)
+    exchange = FakeExchange(
+        {"ETH/USDT:USDT": ("SHORT", 2.0), "BTC/USDT:USDT": ("LONG", 3.0)}
+    )
+    bot = AdaptiveMultiArbBot(exchange, [config], settings(tmp_path))
+    item = basket(stage="CLOSING")
+    bot.baskets[item.pair_name] = item
+    bot.run_once()
+    assert item.pair_name not in bot.baskets
+    assert exchange.positions["ETH/USDT:USDT"][1] == 0
+    assert exchange.positions["BTC/USDT:USDT"][1] == 0
+
+
+def test_balance_uses_mode_currency(tmp_path):
+    exchange = FakeExchange()
+    sandbox_settings = settings(tmp_path)
+    bot = AdaptiveMultiArbBot(exchange, [PairConfig()], sandbox_settings)
+    assert bot.get_balance() == 10000.0
+    real_settings = settings(tmp_path)
+    real_settings.use_sandbox = False
+    real_settings.allow_live_trading = True
+    real_bot = AdaptiveMultiArbBot(exchange, [PairConfig()], real_settings)
+    assert real_bot.get_balance() == 20000.0
 
 
 def test_real_mode_requires_explicit_approval(monkeypatch, tmp_path):

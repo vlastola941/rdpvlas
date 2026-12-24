@@ -43,7 +43,9 @@ CSV format for each leg: `timestamp,close` or `time,close`.
 
 ## Live module
 
-`live.py` uses BingX through ccxt. Credentials are read from `~/.env` by default; `BINGX_ENV_FILE` can override the path. Never commit the `.env` file.
+`live.py` contains `AdaptiveMultiArbBot` with a five-pair `DEFAULT_PORTFOLIO`, maximum two active baskets and adaptive z-score entries. `LiveArbBot` remains as a single-pair compatibility wrapper.
+
+Credentials are read from `~/.env` by default; `BINGX_ENV_FILE` can override the path. Never commit the `.env` file.
 
 ```bash
 cp bingx_arb/.env.example ~/.env
@@ -52,16 +54,21 @@ python -m pairsbot.live --once
 python -m pairsbot.live
 ```
 
-- `USE_SANDBOX=True` is the default for demo VST.
+- `USE_SANDBOX=True` is the default for demo VST; sandbox still sends exchange orders.
 - Real trading additionally requires `ALLOW_LIVE_TRADING=True`.
-- State is stored outside the repository in `~/.bingx_live_state_<pair>.json`.
+- State is stored outside the repository in `~/.bingx_adaptive_multi_state.json`.
 - A basket is created before leg A. Any order failure, partial hedge or position mismatch triggers `EMERGENCY` and flatten of both legs.
+- `CLOSING` and `EMERGENCY` baskets are reconciled on every scan, not only at startup.
+- Realized PnL, fees and optional funding are registered in `RiskManager`; daily loss and drawdown locks now receive PnL.
+- Balance uses the correct sandbox/real currency and distinguishes total equity from free balance.
+- Notifications are cross-platform; Telegram is disabled unless `ENABLE_TELEGRAM=True`.
 - A basket is removed only after both exchange positions are confirmed flat. Invalid state blocks new entries.
 - Live entries use market orders for both legs; limit-order queue/adverse-selection modeling remains a separate research task.
 
 ## Limitations
 
-- Single-pair backtest; portfolio `MAX_ACTIVE_BASKETS` is not modeled.
+- Single-pair backtest; portfolio `MAX_ACTIVE_BASKETS` is not modeled in research backtest.
+- Adaptive z-score entries and multi-pair live logic require separate walk-forward validation.
 - Both legs are assumed to fill at next open; order-book queue, partial fills and adverse selection are not modeled.
 - Funding defaults to zero and must be set explicitly for perps.
 - Contract multipliers, liquidation and borrow costs are not modeled.
