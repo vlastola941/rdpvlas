@@ -41,6 +41,24 @@ python -m pairsbot signal --csv-a data/eth_usdt_15m.csv --csv-b data/btc_usdt_15
 
 CSV format for each leg: `timestamp,close` or `time,close`.
 
+## Live module
+
+`live.py` uses BingX through ccxt. Credentials are read from `~/.env` by default; `BINGX_ENV_FILE` can override the path. Never commit the `.env` file.
+
+```bash
+cp bingx_arb/.env.example ~/.env
+# Edit ~/.env with your keys
+python -m pairsbot.live --once
+python -m pairsbot.live
+```
+
+- `USE_SANDBOX=True` is the default for demo VST.
+- Real trading additionally requires `ALLOW_LIVE_TRADING=True`.
+- State is stored outside the repository in `~/.bingx_live_state_<pair>.json`.
+- A basket is created before leg A. Any order failure, partial hedge or position mismatch triggers `EMERGENCY` and flatten of both legs.
+- A basket is removed only after both exchange positions are confirmed flat. Invalid state blocks new entries.
+- Live entries use market orders for both legs; limit-order queue/adverse-selection modeling remains a separate research task.
+
 ## Limitations
 
 - Single-pair backtest; portfolio `MAX_ACTIVE_BASKETS` is not modeled.
