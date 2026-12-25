@@ -60,7 +60,9 @@ def complete_bar_end(now: datetime | None = None, timeframe_minutes: int = 15) -
         current = current.replace(tzinfo=timezone.utc)
     else:
         current = current.astimezone(timezone.utc)
-    floor = current.replace(minute=(current.minute // timeframe_minutes) * timeframe_minutes, second=0, microsecond=0)
+    interval_seconds = timeframe_minutes * 60
+    floor_timestamp = int(current.timestamp()) - int(current.timestamp()) % interval_seconds
+    floor = datetime.fromtimestamp(floor_timestamp, timezone.utc)
     return floor - pd.Timedelta(minutes=timeframe_minutes)
 
 
@@ -94,14 +96,23 @@ def write_ohlcv_cache(path: Path, frame: pd.DataFrame):
     output.to_csv(path, index=False)
 
 
-def historical_daily_volume_usdt(frame: pd.DataFrame, start, end) -> float:
+TIMEFRAME_MINUTES = {"15m": 15, "1h": 60, "4h": 240, "1d": 1440}
+
+
+def timeframe_minutes(timeframe: str) -> int:
+    if timeframe not in TIMEFRAME_MINUTES:
+        raise ValueError(f"unsupported timeframe: {timeframe}")
+    return TIMEFRAME_MINUTES[timeframe]
+
+
+def historical_daily_volume_usdt(frame: pd.DataFrame, start, end, timeframe: str = "15m") -> float:
     if frame.empty:
         return 0.0
     period = frame.loc[start:end]
     if period.empty:
         return 0.0
     quote_volume = period["volume"].astype(float) * period["close"].astype(float)
-    elapsed_days = max((period.index[-1] - period.index[0]).total_seconds() / 86400 + 15 / 1440, 1 / 96)
+    elapsed_days = max((period.index[-1] - period.index[0]).total_seconds() / 86400 + timeframe_minutes(timeframe) / 1440, 1 / 96)
     return float(quote_volume.sum() / elapsed_days)
 
 
@@ -122,17 +133,19 @@ class BingxPublicClient:
     def fetch_tickers(self) -> dict:
         return self.exchange.fetch_tickers()
 
-    def fetch_ohlcv(self, symbol: str, start: datetime, end: datetime, cache_dir: Path, refresh: bool = False) -> pd.DataFrame:
-        path = cache_dir / f"{safe_symbol(symbol)}_15m.csv"
+    def fetch_ohlcv(self, symbol: str, start: datetime, end: datetime, cache_dir: Path, refresh: bool = False, timeframe: str = "15m") -> pd.DataFrame:
+        minutes = timeframe_minutes(timeframe)
+        suffix = "15m" if timeframe == "15m" else timeframe
+        path = cache_dir / f"{safe_symbol(symbol)}_{suffix}.csv"
         cached = read_ohlcv_cache(path)
-        if not refresh and not cached.empty and cached.index.min() <= start and cached.index.max() >= end - pd.Timedelta(minutes=15):
+        if not refresh and not cached.empty and cached.index.min() <= start and cached.index.max() >= end - pd.Timedelta(minutes=minutes):
             return cached.loc[start:end]
-        interval_ms = 15 * 60 * 1000
+        interval_ms = minutes * 60 * 1000
         cursor = int(start.timestamp() * 1000)
         end_ms = int(end.timestamp() * 1000)
         rows = []
         while cursor < end_ms:
-            batch = self.exchange.fetch_ohlcv(symbol, "15m", since=cursor, limit=1000)
+            batch = self.exchange.fetch_ohlcv(symbol, timeframe, since=cursor, limit=1000)
             if not batch:
                 break
             rows.extend(row for row in batch if int(row[0]) < end_ms)

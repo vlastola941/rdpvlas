@@ -59,6 +59,23 @@ python -m pairsbot.pair_selection \
 
 Raw OHLCV/funding caches belong outside the repository. The report contains aggregate results only.
 
+## Higher-timeframe comparative study
+
+`python -m pairsbot.comparative_study` runs a 120-day, end-exclusive H1/H4 Kalman + Maker/taker-fallback study and H4/D1 Donchian/ATR trend study on the same OOS boundary. It preserves the strict cointegration, correlation, entry-z and cost-coverage filters; screen-rejected pairs receive diagnostics only and cannot be selected.
+
+```bash
+python -m pairsbot.comparative_study \
+  --data-dir /tmp/bingx_pair_cache \
+  --days 120 \
+  --end-exclusive 2026-12-25T00:00:00Z \
+  --max-coins 28 \
+  --top-pairs 20 \
+  --trend-coins 20 \
+  --report docs/PAIR_SELECTION_REPORT.md
+```
+
+The completed run evaluated 50 pair-timeframe diagnostics and 44 asset-timeframe trend tests. No pair or directional module met the positive-OOS, per-fold, funding and drawdown criteria, so `DEFAULT_PORTFOLIO` remains empty and no trend module was connected. See the appended comparison in [PAIR_SELECTION_REPORT.md](docs/PAIR_SELECTION_REPORT.md).
+
 ## Live module
 
 `live.py` contains `AdaptiveMultiArbBot`; `DEFAULT_PORTFOLIO` is empty until pairs pass the report's out-of-sample criteria. `LiveArbBot` remains as a single-pair compatibility wrapper. Maximum two active baskets and adaptive z-score entries remain unchanged.
@@ -87,7 +104,7 @@ python -m pairsbot.live
 
 - The original `backtest.py` is a single-pair research implementation; `validation.py` provides continuous walk-forward validation and next-open execution.
 - Adaptive z-score entries and multi-pair live logic still require separate forward validation.
-- Both legs are assumed to fill at next open in walk-forward research; order-book queue, partial fills and adverse selection are not modeled.
+- The M15 `validation.py` research assumes next-open fills. The H1/H4 `limit_execution.py` model references limit prices to the signal-bar close, requires both next-bar limit legs for Maker pricing, and uses execution-bar-close taker fallback/flattening otherwise; order-book queue and adverse selection remain unmodeled.
 - Live funding defaults to zero and must be set explicitly for perps; walk-forward research uses historical funding events instead.
 - Contract multipliers, liquidation and borrow costs are not modeled.
 - No real-money deployment is recommended without out-of-sample evidence.

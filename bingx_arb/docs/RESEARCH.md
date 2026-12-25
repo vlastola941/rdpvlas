@@ -6,6 +6,12 @@ See [PAIR_SELECTION_REPORT.md](PAIR_SELECTION_REPORT.md) for the 60-day BingX M1
 
 No evaluated pair had a positive holdout result after costs. `DEFAULT_PORTFOLIO` is therefore empty. AVAX_LINK and DOGE_PEPE were explicitly evaluated and rejected by the unchanged cointegration filter.
 
+## Higher-timeframe comparison
+
+The appended report section covers a 120-day window ending exclusively at `2026-12-25T00:00:00Z`, with the first 80 days for screening/training and the final 40 days for OOS. H1/H4 pair diagnostics use prior-fold Kalman hedge updates and next-bar limit execution (2 bps Maker, 5 bps taker fallback, slippage and signed funding). H4/D1 directional tests use closed-bar Donchian breakouts, next-open taker execution, ATR trailing stops and TP3R/TP5R partial-lot accounting.
+
+The run produced 50 pair-timeframe diagnostics and 44 trend tests, with zero eligible instruments after aggregate/per-fold PnL, funding and drawdown checks. Screen-rejected pairs were diagnostics only. No live portfolio or trend module was enabled.
+
 ## Original filter smoke test
 
 Smoke test on public Binance BTC/ETH M15 data, 2026-10-01 — 2026-12-24, 8 065 aligned bars per leg:

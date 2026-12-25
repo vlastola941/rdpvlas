@@ -27,6 +27,7 @@ class ScreenConfig:
     funding_cost_bps_per_day: float = 0.0
     cost_coverage: float = 1.25
     require_funding_history: bool = True
+    timeframe_minutes: int = 15
 
     def __post_init__(self):
         if self.min_daily_volume_usdt <= 0 or self.lookback < 30:
@@ -37,6 +38,8 @@ class ScreenConfig:
             raise ValueError("invalid entry/exit settings")
         if self.cost_coverage < 1.0:
             raise ValueError("cost coverage must be at least one")
+        if self.timeframe_minutes <= 0:
+            raise ValueError("timeframe_minutes must be positive")
 
     def pair_config(self, name: str, symbol_a: str, symbol_b: str) -> PairConfig:
         return PairConfig(
@@ -118,7 +121,7 @@ def screen_pair(
     pair_name = name or f"{asset_from_symbol(symbol_a)}_{asset_from_symbol(symbol_b)}"
     pair_config = config.pair_config(pair_name, symbol_a, symbol_b)
     execution = config.execution_config(funding_bps_per_day)
-    holding_days = config.max_hold_bars * 15 / 1440
+    holding_days = config.max_hold_bars * config.timeframe_minutes / 1440
     cost_pct = round_trip_cost_pct(execution, holding_days)
     required_move = max(config.min_expected_move_pct, cost_pct * config.cost_coverage)
     base = PairCandidate(
