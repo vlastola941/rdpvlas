@@ -1,4 +1,5 @@
 import argparse
+from pathlib import Path
 
 import pandas as pd
 
@@ -118,11 +119,34 @@ def main():
     signal_parser = subparsers.add_parser("signal")
     add_pair_arguments(signal_parser)
 
+    pair_parser = subparsers.add_parser("pair-select")
+    pair_parser.add_argument("--data-dir", type=Path, default=Path.home() / ".bingx_pair_selection_cache")
+    pair_parser.add_argument("--days", type=int, default=60)
+    pair_parser.add_argument("--max-coins", type=int, default=56)
+    pair_parser.add_argument("--top-pairs", type=int, default=20)
+    pair_parser.add_argument("--refresh", action="store_true")
+    pair_parser.add_argument("--end", help="Inclusive last complete M15 bar, ISO-8601 UTC")
+    pair_parser.add_argument("--report", type=Path, default=Path("docs/PAIR_SELECTION_REPORT.md"))
+
     args = parser.parse_args()
     if args.command == "backtest":
         run_backtest_command(args)
     elif args.command == "signal":
         run_signal_command(args)
+    elif args.command == "pair-select":
+        from .pair_selection import run_pair_selection
+
+        result = run_pair_selection(
+            data_dir=args.data_dir,
+            days=args.days,
+            max_coins=args.max_coins,
+            top_pairs=args.top_pairs,
+            refresh=args.refresh,
+            report_path=args.report,
+            end_time=args.end,
+        )
+        print(f"Report: {args.report}")
+        print("Portfolio:", ", ".join(item["candidate"].name for item in result["portfolio"]) or "NONE")
 
 
 if __name__ == "__main__":

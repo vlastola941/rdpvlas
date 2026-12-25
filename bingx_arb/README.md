@@ -2,13 +2,13 @@
 
 **Security:** the uploaded original contained hardcoded BingX API credentials. They were not committed or used. Revoke/rotate them and keep credentials only in environment variables.
 
-**Trading:** this is a CSV research and signal tool. It does not connect to BingX, send Telegram messages or place real orders.
+**Trading:** research modules use public market data and do not place orders. The optional live module can send exchange orders only after explicit configuration; sandbox mode remains the default and still sends sandbox orders.
 
 ## What changed
 
 - Engle–Granger cointegration test instead of correlation alone.
 - Log-log OLS hedge ratio and frozen train/holdout model.
-- Closed bars and next-open entries/exits to reduce lookahead.
+- Closed-bar signals and next-open execution in `validation.py` to reduce lookahead.
 - Taker fee, slippage and optional funding-cost assumptions.
 - Daily loss and drawdown locks.
 - No execution of one leg without the other.
@@ -41,11 +41,29 @@ python -m pairsbot signal --csv-a data/eth_usdt_15m.csv --csv-b data/btc_usdt_15
 
 CSV format for each leg: `timestamp,close` or `time,close`.
 
+## Pair selection and walk-forward validation
+
+`python -m pairsbot.pair_selection` (or `python -m pairsbot pair-select`) screens liquid USDT-M perpetuals by sector using only screen-window liquidity, correlation and Engle–Granger filters. It then runs continuous walk-forward validation with closed-bar signals, next-open execution, taker fees, slippage and signed historical funding cash flows.
+
+The generated [pair selection report](docs/PAIR_SELECTION_REPORT.md) covers 60 days of M15 data. No candidate had a positive out-of-sample result after costs, so `DEFAULT_PORTFOLIO` is intentionally empty. Do not repopulate it without a new validated report.
+
+```bash
+python -m pairsbot.pair_selection \
+  --data-dir /tmp/bingx_pair_cache \
+  --days 60 \
+  --max-coins 56 \
+  --top-pairs 20 \
+  --end 2026-12-25T01:00:00Z \
+  --report docs/PAIR_SELECTION_REPORT.md
+```
+
+Raw OHLCV/funding caches belong outside the repository. The report contains aggregate results only.
+
 ## Live module
 
-`live.py` contains `AdaptiveMultiArbBot` with a five-pair `DEFAULT_PORTFOLIO`, maximum two active baskets and adaptive z-score entries. `LiveArbBot` remains as a single-pair compatibility wrapper.
+`live.py` contains `AdaptiveMultiArbBot`; `DEFAULT_PORTFOLIO` is empty until pairs pass the report's out-of-sample criteria. `LiveArbBot` remains as a single-pair compatibility wrapper. Maximum two active baskets and adaptive z-score entries remain unchanged.
 
-Credentials are read from `~/.env` by default; `BINGX_ENV_FILE` can override the path. Never commit the `.env` file.
+Credentials are read from `~/.env` by default; `BINGX_ENV_FILE` can override the path. Never commit the `.env` file. With the empty default portfolio, the live CLI exits without connecting to the exchange; supply newly validated configs programmatically before running it.
 
 ```bash
 cp bingx_arb/.env.example ~/.env
@@ -67,10 +85,10 @@ python -m pairsbot.live
 
 ## Limitations
 
-- Single-pair backtest; portfolio `MAX_ACTIVE_BASKETS` is not modeled in research backtest.
-- Adaptive z-score entries and multi-pair live logic require separate walk-forward validation.
-- Both legs are assumed to fill at next open; order-book queue, partial fills and adverse selection are not modeled.
-- Funding defaults to zero and must be set explicitly for perps.
+- The original `backtest.py` is a single-pair research implementation; `validation.py` provides continuous walk-forward validation and next-open execution.
+- Adaptive z-score entries and multi-pair live logic still require separate forward validation.
+- Both legs are assumed to fill at next open in walk-forward research; order-book queue, partial fills and adverse selection are not modeled.
+- Live funding defaults to zero and must be set explicitly for perps; walk-forward research uses historical funding events instead.
 - Contract multipliers, liquidation and borrow costs are not modeled.
 - No real-money deployment is recommended without out-of-sample evidence.
 

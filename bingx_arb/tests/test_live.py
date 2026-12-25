@@ -4,7 +4,7 @@ import pandas as pd
 import pytest
 
 from pairsbot.config import ExecutionConfig, PairConfig
-from pairsbot.live import AdaptiveMultiArbBot, LiveArbBot, LiveBasket, LiveSettings, calculate_basket_pnl, flatten_symbol, load_live_settings
+from pairsbot.live import AdaptiveMultiArbBot, DEFAULT_PORTFOLIO, LiveArbBot, LiveBasket, LiveSettings, calculate_basket_pnl, flatten_symbol, load_live_settings
 from pairsbot.research import PairModel
 
 
@@ -90,6 +90,18 @@ def basket(stage="EMERGENCY"):
         stage=stage,
         model={"alpha": 0.0, "beta": 1.0, "spread_mean": 0.0, "spread_std": 1.0, "correlation": 1.0, "coint_pvalue": 0.0},
     )
+
+
+def test_default_portfolio_contains_only_validated_pairs():
+    assert DEFAULT_PORTFOLIO == []
+
+
+def test_live_rejects_weakened_statistical_filters(tmp_path):
+    exchange = FakeExchange()
+    with pytest.raises(ValueError):
+        AdaptiveMultiArbBot(exchange, [PairConfig(coint_p_max=0.10)], settings(tmp_path))
+    with pytest.raises(ValueError):
+        AdaptiveMultiArbBot(exchange, [PairConfig(entry_z=1.5)], settings(tmp_path))
 
 
 def test_flatten_symbol_closes_position(tmp_path):

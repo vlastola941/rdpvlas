@@ -18,13 +18,7 @@ from .config import ExecutionConfig, PairConfig, RiskConfig
 from .research import PairModel, add_zscore, expected_move_pct, fit_model, model_passes
 from .risk import RiskManager
 
-DEFAULT_PORTFOLIO = [
-    PairConfig(name="SOL_ETH", symbol_a="SOL/USDT", symbol_b="ETH/USDT", lookback=120, entry_z=2.15, exit_z=0.0, stop_z=3.8, min_expected_move_pct=0.85, max_hold_bars=56),
-    PairConfig(name="ADA_XRP", symbol_a="ADA/USDT", symbol_b="XRP/USDT", lookback=140, entry_z=2.25, exit_z=0.0, stop_z=4.0, min_expected_move_pct=0.95, max_hold_bars=56),
-    PairConfig(name="AVAX_LINK", symbol_a="AVAX/USDT", symbol_b="LINK/USDT", lookback=140, entry_z=2.25, exit_z=0.0, stop_z=4.0, min_expected_move_pct=1.00, max_hold_bars=56),
-    PairConfig(name="SUI_SOL", symbol_a="SUI/USDT", symbol_b="SOL/USDT", lookback=100, entry_z=2.35, exit_z=0.1, stop_z=4.0, min_expected_move_pct=1.15, max_hold_bars=48),
-    PairConfig(name="DOGE_PEPE", symbol_a="1000PEPE/USDT", symbol_b="DOGE/USDT", lookback=96, entry_z=2.45, exit_z=0.2, stop_z=4.2, min_expected_move_pct=1.50, max_hold_bars=48),
-]
+DEFAULT_PORTFOLIO = []
 
 MAX_ACTIVE_BASKETS = 2
 MAX_ADAPTIVE_Z = 2.95
@@ -349,6 +343,9 @@ class AdaptiveMultiArbBot:
             configs = [configs]
         self.exchange = exchange
         self.configs = [replace(config, notional_per_leg_usdt=settings.notional_per_leg) for config in configs]
+        for config in self.configs:
+            if config.coint_p_max > 0.05 or config.min_correlation < 0.80 or config.entry_z < 2.1 or config.min_expected_move_pct <= 0:
+                raise ValueError("Live configs must preserve strict cointegration and entry-cost filters")
         self.config = self.configs[0] if len(self.configs) == 1 else None
         self.settings = settings
         self.hedge_mode = hedge_mode
@@ -727,6 +724,9 @@ def main():
     parser.add_argument("--once", action="store_true")
     args = parser.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+    if not DEFAULT_PORTFOLIO:
+        print("No pairs passed out-of-sample validation; see docs/PAIR_SELECTION_REPORT.md")
+        return
     settings = load_live_settings()
     exchange = create_bingx_exchange(settings)
     bot = AdaptiveMultiArbBot(exchange, DEFAULT_PORTFOLIO, settings, detect_hedge_mode(exchange))
