@@ -30,12 +30,13 @@ DATA_SOURCES = {
     "USTEC": {"yahoo": "NQ=F", "proxy": "CME Nasdaq-100 futures; not MT5 USTEC CFD"},
 }
 
-TIMEFRAME_MINUTES = {"M15": 15, "H1": 60}
+TIMEFRAME_MINUTES = {"M15": 15, "H1": 60, "H4": 240}
+DERIVED_TIMEFRAMES = {"H4"}
 
 
 def normalize_ohlcv(frame: pd.DataFrame, timeframe: str) -> pd.DataFrame:
     if timeframe not in TIMEFRAME_MINUTES:
-        raise ValueError("timeframe must be M15 or H1")
+        raise ValueError("timeframe must be M15, H1 or H4")
     required = {"open", "high", "low", "close"}
     if not required.issubset(frame.columns) or frame.empty:
         return pd.DataFrame(columns=["open", "high", "low", "close", "volume"], index=pd.DatetimeIndex([], tz="UTC"))
@@ -73,12 +74,23 @@ def _yahoo_url(symbol: str, interval: str, period: str) -> str:
 
 
 def fetch_yahoo_ohlcv(symbol: str, timeframe: str = "H1", period: str = "60d", cache_dir: str | Path | None = None, refresh: bool = False) -> pd.DataFrame:
-    interval = {"M15": "15m", "H1": "1h"}[timeframe]
+    if timeframe not in TIMEFRAME_MINUTES:
+        raise ValueError("timeframe must be M15, H1 or H4")
     cache_path = None
     if cache_dir is not None:
         cache_path = Path(cache_dir) / f"{symbol.replace('/', '_').replace('^', '')}_{timeframe}.csv"
         if cache_path.exists() and not refresh:
             return load_ohlcv_csv(cache_path, timeframe)
+    if timeframe == "H4":
+        h1_frame = fetch_yahoo_ohlcv(symbol, "H1", period, cache_dir, refresh)
+        frame = normalize_ohlcv(h1_frame, "H4")
+        if frame.empty:
+            raise ValueError(f"Yahoo returned no complete H4 bars for {symbol}")
+        if cache_path is not None:
+            cache_path.parent.mkdir(parents=True, exist_ok=True)
+            frame.rename_axis("timestamp").reset_index().to_csv(cache_path, index=False)
+        return frame
+    interval = {"M15": "15m", "H1": "1h"}[timeframe]
     request = urllib.request.Request(_yahoo_url(symbol, interval, period), headers={"User-Agent": "Mozilla/5.0", "Accept": "application/json"})
     with urllib.request.urlopen(request, timeout=45) as response:
         payload = json.load(response)

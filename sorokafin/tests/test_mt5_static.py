@@ -12,12 +12,16 @@ def test_mt5_source_contains_required_controls_and_filling_modes():
     for name in (
         "InpEnableCross",
         "InpEnableCube",
+        "InpEnableLiquidity",
         "InpEnableReversal",
         "InpRiskPercent",
         "InpMaxSpreadPoints",
         "InpMaxDailyLossPct",
         "InpMaxDrawdownPct",
         "InpMagicNumber",
+        "InpLiquidityImpulseATR",
+        "InpLiquidityFractalBars",
+        "InpReversalTargetR",
     ):
         assert name in text
     for mode in ("SYMBOL_FILLING_IOC", "SYMBOL_FILLING_FOK", "SYMBOL_FILLING_RETURN"):
@@ -25,7 +29,13 @@ def test_mt5_source_contains_required_controls_and_filling_modes():
     assert "PositionClosePartial" in text
     assert "ACCOUNT_MARGIN_MODE_RETAIL_HEDGING" in text
     assert "CheckCubePendingExpiry" in text
+    assert "CheckLiquidityPendingExpiry" in text
+    assert "ProcessCrossReversalRequest" in text
+    assert "DrawLiquidityVisual" in text
     assert "OBJ_RECTANGLE" in text
+    assert "input double InpRiskPercent = 1.0;" in text
+    assert "input double InpCrossTPR = 3.75;" in text
+    assert "input double InpCubeTrailATR = 0.0;" in text
 
 
 def test_mt5_source_has_balanced_delimiters_and_no_secret_assignments():

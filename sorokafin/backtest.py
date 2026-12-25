@@ -5,7 +5,22 @@ import math
 import numpy as np
 import pandas as pd
 
-from .models import CrossConfig, CrossSignal, CubeConfig, CubeSignal, CubeSetup, atr_at, detect_cross, detect_engulfing, update_cube_setup
+from .models import (
+    CrossConfig,
+    CrossSignal,
+    CubeConfig,
+    CubeSignal,
+    CubeSetup,
+    LiquidityConfig,
+    LiquiditySignal,
+    LiquiditySetup,
+    atr_at,
+    detect_cross,
+    detect_engulfing,
+    detect_liquidity_impulse,
+    update_cube_setup,
+    update_liquidity_setup,
+)
 
 
 @dataclass(frozen=True)
@@ -31,7 +46,7 @@ class InstrumentSpec:
 @dataclass(frozen=True)
 class RiskConfig:
     initial_equity: float = 10000.0
-    risk_percent: float = 0.75
+    risk_percent: float = 1.0
     max_daily_loss_pct: float = 2.0
     max_drawdown_pct: float = 5.0
 
@@ -44,15 +59,17 @@ class RiskConfig:
 class BacktestConfig:
     cross: CrossConfig = field(default_factory=CrossConfig)
     cube: CubeConfig = field(default_factory=CubeConfig)
-    models: tuple[str, ...] = ("cross", "cube")
+    liquidity: LiquidityConfig = field(default_factory=LiquidityConfig)
+    models: tuple[str, ...] = ("cross", "cube", "liquidity")
     atr_period: int = 14
     cross_max_wait_bars: int = 4
     cube_order_expiry_bars: int = 3
+    liquidity_order_expiry_bars: int = 3
 
     def __post_init__(self):
-        if not self.models or any(model not in {"cross", "cube"} for model in self.models):
+        if not self.models or any(model not in {"cross", "cube", "liquidity"} for model in self.models):
             raise ValueError("invalid model selection")
-        if self.atr_period < 1 or self.cross_max_wait_bars < 1 or self.cube_order_expiry_bars < 1:
+        if self.atr_period < 1 or self.cross_max_wait_bars < 1 or self.cube_order_expiry_bars < 1 or self.liquidity_order_expiry_bars < 1:
             raise ValueError("invalid backtest lookback settings")
 
 
@@ -65,10 +82,12 @@ class PendingOrder:
     limit_price: float | None = None
     cross: CrossSignal | None = None
     cube: CubeSignal | None = None
+    liquidity: LiquiditySignal | None = None
     reversal: bool = False
     reversal_used: bool = False
     risk_distance: float | None = None
     take_profit_r: float | None = None
+    stop_r: float | None = None
 
 
 @dataclass
@@ -84,11 +103,12 @@ class ActivePosition:
     remaining_volume: float
     entry_index: int
     entry_time: pd.Timestamp
-    source: CrossSignal | CubeSignal | None
+    source: CrossSignal | CubeSignal | LiquiditySignal | None
     atr: float
     partial_done: bool = False
     trail: float = 0.0
     reversal_used: bool = False
+    breakout_level: float = 0.0
 
 
 class RiskState:
@@ -204,23 +224,31 @@ class BacktestEngine:
         self.pending: PendingOrder | None = None
         self.active: ActivePosition | None = None
         self.cube_setups: dict[str, CubeSetup] = {}
+        self.liquidity_setups: dict[str, LiquiditySetup] = {}
         self.trades: list[dict] = []
         self.curve: list[dict] = []
         self.rejections: Counter = Counter()
         self.position_counter = 0
 
     def run(self) -> dict:
-        warmup = self.config.cube.max_wait_bars + 3 if "cube" in self.config.models else 0
+        warmup = 0
+        if "cube" in self.config.models:
+            warmup = max(warmup, self.config.cube.max_wait_bars + 3)
+        if "liquidity" in self.config.models:
+            warmup = max(warmup, self.config.liquidity.max_wait_bars + 3)
         processing_start = max(0, self.start_index - warmup)
         for index in range(processing_start, self.end_index):
             row = self.frame.iloc[index]
             timestamp = self.frame.index[index]
             if index < self.start_index:
                 self._update_cube_setups(index)
+                self._update_liquidity_setups(index)
                 continue
             self.risk.roll_day(timestamp)
-            self._process_pending(index, row)
+            pending_before = self.pending
             self._process_active(index, row)
+            if self.active is None and self.pending is pending_before:
+                self._process_pending(index, row)
             if self.active is None and self.pending is None and index + 1 < self.end_index:
                 self._generate_signals(index, row)
             self._append_curve(index, row)
@@ -262,8 +290,28 @@ class BacktestEngine:
                     self.cube_setups[direction] = new_setup
         return signals
 
+    def _update_liquidity_setups(self, index: int) -> list[LiquiditySignal]:
+        if "liquidity" not in self.config.models:
+            return []
+        signals = []
+        for direction in ("LONG", "SHORT"):
+            setup = self.liquidity_setups.get(direction)
+            if setup is not None:
+                signal = update_liquidity_setup(setup, self.frame, index, self.config.liquidity, self.config.atr_period)
+                if signal is not None:
+                    signals.append(signal)
+                    del self.liquidity_setups[direction]
+                elif index - setup.impulse_index > self.config.liquidity.max_wait_bars:
+                    del self.liquidity_setups[direction]
+            if direction not in self.liquidity_setups:
+                new_setup = detect_liquidity_impulse(self.frame, index, self.config.liquidity, self.config.atr_period)
+                if new_setup is not None and new_setup.direction == direction:
+                    self.liquidity_setups[direction] = new_setup
+        return signals
+
     def _generate_signals(self, index: int, row):
         cube_signals = self._update_cube_setups(index)
+        liquidity_signals = self._update_liquidity_setups(index)
         if "cross" in self.config.models:
             signal = detect_cross(self.frame, index, self.config.cross, self.config.atr_period)
             if signal is not None:
@@ -292,6 +340,19 @@ class BacktestEngine:
                 expire_index=index + self.config.cube_order_expiry_bars if signal.entry_mode == "limit" else index + 1,
                 limit_price=signal.limit_price,
                 cube=signal,
+            )
+        if self.pending is None and "liquidity" in self.config.models and liquidity_signals:
+            signal = liquidity_signals[0]
+            if not self._valid_limit(signal.direction, signal.limit_price, row):
+                self._reject("LIQUIDITY_INVALID_LIMIT")
+                return
+            self.pending = PendingOrder(
+                model="liquidity",
+                direction=signal.direction,
+                signal_index=index,
+                expire_index=index + self.config.liquidity_order_expiry_bars,
+                limit_price=signal.limit_price,
+                liquidity=signal,
             )
 
     def _valid_limit(self, direction: str, limit_price: float | None, row) -> bool:
@@ -332,7 +393,7 @@ class BacktestEngine:
             if not risk_distance or risk_distance <= 0:
                 self._reject("INVALID_REVERSAL_RISK")
                 return
-            stop = actual_price - _sign(pending.direction) * risk_distance
+            stop = actual_price - _sign(pending.direction) * risk_distance * (pending.stop_r or 1.0)
             target = actual_price + _sign(pending.direction) * risk_distance * (pending.take_profit_r or 1.0)
             model = "cross_reversal"
             source = pending.cross
@@ -354,6 +415,15 @@ class BacktestEngine:
                 return
             target = actual_price + _sign(pending.direction) * signal.target_offset
             model = "cube"
+            source = signal
+        elif pending.liquidity is not None:
+            signal = pending.liquidity
+            stop = signal.stop
+            if abs(actual_price - stop) <= 0:
+                self._reject("INVALID_LIQUIDITY_RISK")
+                return
+            target = actual_price + _sign(pending.direction) * signal.target_offset
+            model = "liquidity"
             source = signal
         else:
             self._reject("UNKNOWN_ORDER")
@@ -383,6 +453,7 @@ class BacktestEngine:
             atr=atr,
             trail=actual_price,
             reversal_used=pending.reversal or pending.reversal_used,
+            breakout_level=pending.cross.breakout_level if pending.cross is not None else 0.0,
         )
 
     def _valid_position_prices(self, direction: str, entry: float, stop: float, target: float) -> bool:
@@ -417,81 +488,96 @@ class BacktestEngine:
         active = self.active
         if active is None:
             return
-        if active.model in {"cross", "cross_reversal"}:
-            reason = self._cross_exit_reason(active, row)
-            if reason is None:
-                return
+        if active.model == "cross_reversal":
+            reason = self._exit_reason(active, row, "TP")
+            if reason is not None:
+                raw_exit = active.stop if reason == "SL" else active.target
+                self._close_active(raw_exit, reason, 1.0, index, row)
+            return
+        if active.partial_done:
+            self._process_remaining_position(active, index, row)
+            return
+        reason = self._exit_reason(active, row, "TP1")
+        if reason == "SL":
             reversal_context = None
-            if reason == "SL" and active.model == "cross" and self.config.cross.reversal and not active.reversal_used:
-                reversal_context = (active.source, active.direction, abs(active.entry_price - active.stop))
-            raw_exit = active.stop if reason == "SL" else active.target
-            self._close_active(raw_exit, reason, 1.0, index, row)
+            if active.model == "cross" and self.config.cross.reversal and not active.reversal_used:
+                reversal_context = (
+                    active.source,
+                    active.direction,
+                    abs(active.entry_price - active.stop),
+                )
+            self._close_active(active.stop, "SL", 1.0, index, row)
             if reversal_context is not None:
                 source, original_direction, risk_distance = reversal_context
-                self.pending = PendingOrder(
-                    model="cross_reversal",
-                    direction="SELL" if original_direction == "BUY" else "BUY",
-                    signal_index=index,
-                    expire_index=index + 1,
-                    reversal=True,
-                    reversal_used=True,
-                    risk_distance=risk_distance,
-                    take_profit_r=1.0,
-                    cross=source if isinstance(source, CrossSignal) else None,
-                )
+                self._create_cross_reversal(source, original_direction, risk_distance, index)
             return
-        if not active.partial_done:
-            reason = self._cube_initial_exit_reason(active, row)
-            if reason == "SL":
-                self._close_active(active.stop, "SL", 1.0, index, row)
-            elif reason == "TP1":
-                self._close_active(active.target, "TP1", self.config.cube.partial_fraction, index, row)
-                if self.active is not None:
-                    self.active.partial_done = True
-                    self.active.stop = self.active.entry_price
-                    self.active.trail = self.active.entry_price
-                    self.active.target = None
+        if reason == "TP1":
+            if active.model == "cross":
+                fraction = self.config.cross.partial_fraction
+            elif active.model == "cube":
+                fraction = self.config.cube.partial_fraction
+            else:
+                fraction = self.config.liquidity.partial_fraction
+            self._close_active(active.target, "TP1", fraction, index, row)
+            if self.active is not None:
+                self.active.partial_done = True
+                self.active.stop = self.active.entry_price
+                self.active.trail = self.active.entry_price
+                self.active.target = None
+
+    def _create_cross_reversal(self, source, original_direction: str, risk_distance: float, index: int):
+        if not isinstance(source, CrossSignal) or risk_distance <= 0 or source.breakout_level <= 0:
+            self._reject("INVALID_REVERSAL_RISK")
             return
-        if self._cube_trailing_exit_reason(active, row):
-            self._close_active(active.stop, "TRAIL_SL", 1.0, index, row)
+        direction = "SELL" if original_direction == "BUY" else "BUY"
+        limit_price = source.breakout_level
+        if not self._valid_limit(direction, limit_price, self.frame.iloc[index]):
+            self._reject("REVERSAL_INVALID_LIMIT")
+            return
+        self.pending = PendingOrder(
+            model="cross_reversal",
+            direction=direction,
+            signal_index=index,
+            expire_index=index + self.config.cross_max_wait_bars,
+            limit_price=limit_price,
+            reversal=True,
+            reversal_used=True,
+            risk_distance=risk_distance,
+            take_profit_r=self.config.cross.reversal_target_r,
+            stop_r=self.config.cross.reversal_stop_r,
+            cross=source,
+        )
+
+    def _process_remaining_position(self, active: ActivePosition, index: int, row):
+        if self._exit_reason(active, row, "TP") == "SL":
+            self._close_active(active.stop, "BREAKEVEN_SL", 1.0, index, row)
+            return
+        if active.model == "cross":
+            return
+        trail_mult = self.config.cube.trail_atr_mult if active.model == "cube" else self.config.liquidity.trail_atr_mult
+        if trail_mult <= 0:
             return
         atr = atr_at(self.frame, index, self.config.atr_period)
+        if atr <= 0:
+            return
         if active.direction == "BUY":
-            active.trail = max(active.entry_price, float(row["close"]) - atr * self.config.cube.trail_atr_mult)
+            active.trail = max(active.entry_price, float(row["close"]) - atr * trail_mult)
         else:
-            active.trail = min(active.entry_price, float(row["close"]) + atr * self.config.cube.trail_atr_mult)
+            active.trail = min(active.entry_price, float(row["close"]) + atr * trail_mult)
         active.stop = active.trail
 
-    def _cross_exit_reason(self, active: ActivePosition, row) -> str | None:
+    def _exit_reason(self, active: ActivePosition, row, target_reason: str) -> str | None:
         if active.direction == "BUY":
             if float(row["low"]) <= active.stop:
                 return "SL"
             if active.target is not None and float(row["high"]) >= active.target:
-                return "TP"
+                return target_reason
         else:
             if float(row["high"]) >= active.stop:
                 return "SL"
             if active.target is not None and float(row["low"]) <= active.target:
-                return "TP"
+                return target_reason
         return None
-
-    def _cube_initial_exit_reason(self, active: ActivePosition, row) -> str | None:
-        if active.direction == "BUY":
-            if float(row["low"]) <= active.stop:
-                return "SL"
-            if active.target is not None and float(row["high"]) >= active.target:
-                return "TP1"
-        else:
-            if float(row["high"]) >= active.stop:
-                return "SL"
-            if active.target is not None and float(row["low"]) <= active.target:
-                return "TP1"
-        return None
-
-    def _cube_trailing_exit_reason(self, active: ActivePosition, row) -> bool:
-        if active.direction == "BUY":
-            return float(row["low"]) <= active.stop
-        return float(row["high"]) >= active.stop
 
     def _close_active(self, raw_exit: float, reason: str, fraction: float, index: int, row):
         active = self.active
