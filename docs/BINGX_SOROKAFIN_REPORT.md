@@ -1039,7 +1039,7 @@ Qualified combinations: **8**.
 - TON has no matching BingX USDT-M market in the inspected universe. PEPE uses the available `1000PEPE/USDT:USDT` contract and is not silently treated as the spot PEPE market.
 - Current ticker eligibility can differ from historical average volume; ineligible rows are retained only for research and are not live-approved.
 - Funding history coverage is reported per combination. Missing funding events are not fabricated; live approval requires complete funding coverage.
-- The live runner starts with an empty portfolio unless combinations are explicitly copied from this report after passing the strict filter.
+- The live runner contains six explicitly requested demo combinations; real USDT trading additionally requires BINGX_REAL_PORTFOLIO_APPROVED=True after a separate fixed-configuration holdout.
 
 ## Reproduce
 

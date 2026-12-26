@@ -68,6 +68,6 @@ def test_strict_qualification_requires_positive_every_fold():
     assert not qualified(item)
 
 
-def test_empty_report_blocks_live_portfolio():
+def test_empty_report_does_not_approve_additional_live_combinations():
     report = build_report({"results": [], "errors": {}, "folds": 3, "start": "start", "end": "end"}, [])
-    assert "live portfolio must remain empty" in report
+    assert "no additional live combinations are approved" in report

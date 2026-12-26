@@ -18,7 +18,22 @@ from .risk import RiskManager, calculate_position_size, round_to_step
 
 
 HOME = Path.home()
-DEFAULT_PORTFOLIO: list["LiveCombination"] = []
+CSV_FIELDS = [
+    "time_utc",
+    "symbol",
+    "timeframe",
+    "model",
+    "action",
+    "direction",
+    "quantity",
+    "entry_price",
+    "exit_price",
+    "sl",
+    "tp",
+    "pnl_usdt",
+    "balance",
+    "state",
+]
 
 
 @dataclass(frozen=True)
@@ -46,22 +61,129 @@ class LiveCombination:
             raise ValueError("invalid live timeframe")
 
 
+DEFAULT_PORTFOLIO: list[LiveCombination] = [
+    LiveCombination(
+        coin="LINK",
+        symbol="LINK/USDT:USDT",
+        timeframe="H1",
+        strategy=StrategyConfig(
+            model="combined",
+            cube_entry_mode="market",
+            liquidity_entry_mode="limit",
+            min_body_atr=1.0,
+            liquidity_impulse_atr=1.5,
+            liquidity_use_wick=False,
+        ),
+        net_pnl_usdt=1354.48,
+        profit_factor=99.0,
+        round_trips=5,
+        positive_folds=3,
+        fold_count=3,
+        max_drawdown_pct=1.42,
+    ),
+    LiveCombination(
+        coin="ETH",
+        symbol="ETH/USDT:USDT",
+        timeframe="M15",
+        strategy=StrategyConfig(model="cube", cube_entry_mode="market", min_body_atr=1.0),
+        net_pnl_usdt=975.08,
+        profit_factor=1.93,
+        round_trips=21,
+        positive_folds=3,
+        fold_count=3,
+        max_drawdown_pct=5.03,
+    ),
+    LiveCombination(
+        coin="BTC",
+        symbol="BTC/USDT:USDT",
+        timeframe="H1",
+        strategy=StrategyConfig(
+            model="combined",
+            cube_entry_mode="market",
+            liquidity_entry_mode="limit",
+            min_body_atr=0.0,
+            liquidity_impulse_atr=1.5,
+            liquidity_use_wick=False,
+        ),
+        net_pnl_usdt=724.17,
+        profit_factor=2.87,
+        round_trips=9,
+        positive_folds=3,
+        fold_count=3,
+        max_drawdown_pct=5.02,
+    ),
+    LiveCombination(
+        coin="XRP",
+        symbol="XRP/USDT:USDT",
+        timeframe="H1",
+        strategy=StrategyConfig(model="cube", cube_entry_mode="market", min_body_atr=0.0),
+        net_pnl_usdt=619.27,
+        profit_factor=4.10,
+        round_trips=6,
+        positive_folds=3,
+        fold_count=3,
+        max_drawdown_pct=2.88,
+    ),
+    LiveCombination(
+        coin="LINK",
+        symbol="LINK/USDT:USDT",
+        timeframe="H4",
+        strategy=StrategyConfig(
+            model="combined",
+            cube_entry_mode="market",
+            liquidity_entry_mode="limit",
+            min_body_atr=0.0,
+            liquidity_impulse_atr=1.5,
+            liquidity_use_wick=False,
+        ),
+        net_pnl_usdt=439.15,
+        profit_factor=5.27,
+        round_trips=5,
+        positive_folds=3,
+        fold_count=3,
+        max_drawdown_pct=2.69,
+    ),
+    LiveCombination(
+        coin="NEAR",
+        symbol="NEAR/USDT:USDT",
+        timeframe="H1",
+        strategy=StrategyConfig(
+            model="combined",
+            cube_entry_mode="market",
+            liquidity_entry_mode="limit",
+            min_body_atr=0.0,
+            liquidity_impulse_atr=2.0,
+            liquidity_use_wick=False,
+        ),
+        net_pnl_usdt=349.93,
+        profit_factor=1.72,
+        round_trips=10,
+        positive_folds=3,
+        fold_count=3,
+        max_drawdown_pct=2.57,
+    ),
+]
+
+
 @dataclass
 class LiveSettings:
     api_key: str = ""
     secret_key: str = ""
     use_sandbox: bool = True
     allow_live_trading: bool = False
+    real_portfolio_approved: bool = False
     leverage: int = 5
     poll_seconds: int = 30
     order_expiry_minutes: int = 180
     risk_config: RiskConfig = field(default_factory=RiskConfig)
     execution: ExecutionConfig = field(default_factory=ExecutionConfig)
     state_file: Path = HOME / ".bingx_sorokafin_state.json"
-    log_file: Path = HOME / ".bingx_sorokafin_trades.csv"
+    log_file: Path = HOME / "Desktop" / "bingx_sorokafin_trades.csv"
     enable_telegram: bool = False
     telegram_token: str = ""
     telegram_chat_id: str = ""
+    trail_atr_mult: float = 1.0
+    trail_activation_atr: float = 1.5
 
 
 @dataclass
@@ -78,6 +200,9 @@ class LivePosition:
     entry_time: str
     partial_done: bool = False
     stage: str = "ACTIVE"
+    entry_order_id: str = ""
+    registered_pnl_usdt: float | None = None
+    last_trail_update: str = ""
 
 
 @dataclass
@@ -113,8 +238,11 @@ def load_live_settings(require_credentials: bool = True) -> LiveSettings:
         raise RuntimeError(f"BINGX_API_KEY and BINGX_SECRET_KEY must be set in {env_file}")
     use_sandbox = env_flag("USE_SANDBOX", True)
     allow_live = env_flag("ALLOW_LIVE_TRADING", False)
+    real_portfolio_approved = env_flag("BINGX_REAL_PORTFOLIO_APPROVED", False)
     if not use_sandbox and not allow_live:
         raise RuntimeError("Real trading requires ALLOW_LIVE_TRADING=True")
+    if not use_sandbox and not real_portfolio_approved:
+        raise RuntimeError("Real trading requires BINGX_REAL_PORTFOLIO_APPROVED=True after a fixed-configuration holdout")
     risk_config = RiskConfig(
         initial_equity=float(os.getenv("BINGX_INITIAL_EQUITY", "10000")),
         risk_percent=float(os.getenv("BINGX_RISK_PERCENT", "1.0")),
@@ -129,20 +257,27 @@ def load_live_settings(require_credentials: bool = True) -> LiveSettings:
     order_expiry_minutes = int(os.getenv("BINGX_ORDER_EXPIRY_MINUTES", "180"))
     if order_expiry_minutes < 1:
         raise RuntimeError("BINGX_ORDER_EXPIRY_MINUTES must be positive")
+    trail_atr_mult = float(os.getenv("BINGX_TRAIL_ATR_MULT", "1.0"))
+    trail_activation_atr = float(os.getenv("BINGX_TRAIL_ACTIVATION_ATR", "1.5"))
+    if trail_atr_mult < 0 or trail_activation_atr < 0:
+        raise RuntimeError("ATR trailing settings cannot be negative")
     return LiveSettings(
         api_key=api_key,
         secret_key=secret_key,
         use_sandbox=use_sandbox,
         allow_live_trading=allow_live,
+        real_portfolio_approved=real_portfolio_approved,
         leverage=int(os.getenv("BINGX_LEVERAGE", "5")),
         poll_seconds=int(os.getenv("BINGX_POLL_SECONDS", "30")),
         order_expiry_minutes=order_expiry_minutes,
         risk_config=risk_config,
         state_file=Path(os.getenv("BINGX_STATE_FILE", str(HOME / ".bingx_sorokafin_state.json"))),
-        log_file=Path(os.getenv("BINGX_LOG_FILE", str(HOME / ".bingx_sorokafin_trades.csv"))),
+        log_file=Path(os.getenv("BINGX_LOG_FILE", str(HOME / "Desktop" / "bingx_sorokafin_trades.csv"))),
         enable_telegram=env_flag("ENABLE_TELEGRAM", False),
         telegram_token=os.getenv("TG_TOKEN", "").strip(),
         telegram_chat_id=os.getenv("TG_CHAT_ID", "").strip(),
+        trail_atr_mult=trail_atr_mult,
+        trail_activation_atr=trail_activation_atr,
     )
 
 
@@ -293,13 +428,23 @@ def flatten_symbol(exchange, symbol: str, direction: str, hedge_mode: bool) -> b
 
 def append_csv_log(path: Path, row: dict):
     path.parent.mkdir(parents=True, exist_ok=True)
-    fields = ["time_utc", "symbol", "model", "action", "direction", "quantity", "entry_price", "exit_price", "pnl_usdt", "state"]
-    exists = path.exists()
+    write_header = not path.exists() or path.stat().st_size == 0
+    if not write_header:
+        with path.open("r", encoding="utf-8") as handle:
+            header = handle.readline().rstrip("\r\n")
+        if header != ";".join(CSV_FIELDS):
+            legacy = path.with_name(path.name + ".legacy")
+            counter = 1
+            while legacy.exists():
+                legacy = path.with_name(path.name + f".legacy.{counter}")
+                counter += 1
+            path.replace(legacy)
+            write_header = True
     with path.open("a", newline="", encoding="utf-8") as handle:
-        writer = csv.DictWriter(handle, fieldnames=fields)
-        if not exists:
+        writer = csv.DictWriter(handle, fieldnames=CSV_FIELDS, delimiter=";")
+        if write_header:
             writer.writeheader()
-        writer.writerow({key: row.get(key, "") for key in fields})
+        writer.writerow({key: row.get(key, "") for key in CSV_FIELDS})
 
 
 def notify(settings: LiveSettings, title: str, text: str):
@@ -317,8 +462,8 @@ def notify(settings: LiveSettings, title: str, text: str):
 
 class BingxSorokafinLiveBot:
     def __init__(self, exchange, configurations: list[LiveCombination], settings: LiveSettings, hedge_mode: bool = False):
-        if not settings.use_sandbox and not settings.allow_live_trading:
-            raise RuntimeError("Real trading is disabled")
+        if not settings.use_sandbox and (not settings.allow_live_trading or not settings.real_portfolio_approved):
+            raise RuntimeError("Real trading requires explicit trading and fixed-holdout portfolio approval")
         if not 0.75 <= settings.risk_config.risk_percent <= 1.0 or settings.risk_config.max_positions > 3 or settings.risk_config.max_daily_loss_pct > 2.5 or settings.risk_config.max_drawdown_pct > 6.0:
             raise ValueError("Live risk settings exceed mandatory limits")
         self.exchange = exchange
@@ -330,6 +475,7 @@ class BingxSorokafinLiveBot:
         self.cooldowns: dict[str, float] = {}
         self.positions: dict[str, LivePosition] = {}
         self.pending: dict[str, LivePending] = {}
+        self.reconciled_trade_ids: set[str] = set()
         self._load_state()
         self.balance = self._fetch_balance() if self.configurations else 0.0
         self.risk = RiskManager(settings.risk_config, self.balance if self.balance > 0 else settings.risk_config.initial_equity)
@@ -339,10 +485,18 @@ class BingxSorokafinLiveBot:
     def _configure_leverage(self):
         if not hasattr(self.exchange, "set_leverage"):
             return
+        seen = set()
         for combination in self.configurations:
+            symbol = normalize(combination.symbol)
+            if symbol in seen:
+                continue
+            seen.add(symbol)
             try:
-                params = {} if self.hedge_mode else {"side": "BOTH"}
-                self.exchange.set_leverage(self.settings.leverage, normalize(combination.symbol), params=params)
+                if self.hedge_mode:
+                    self.exchange.set_leverage(self.settings.leverage, symbol, params={"side": "LONG"})
+                    self.exchange.set_leverage(self.settings.leverage, symbol, params={"side": "SHORT"})
+                else:
+                    self.exchange.set_leverage(self.settings.leverage, symbol, params={"side": "BOTH"})
             except Exception:
                 self.state_valid = False
                 logging.exception("Leverage setup failed for %s; entries blocked", combination.symbol)
@@ -371,6 +525,7 @@ class BingxSorokafinLiveBot:
             self.positions = {key: LivePosition(**value) for key, value in data.get("positions", {}).items()}
             self.pending = {key: LivePending(**value) for key, value in data.get("pending", {}).items()}
             self.cooldowns = data.get("cooldowns", {})
+            self.reconciled_trade_ids = set(data.get("reconciled_trade_ids", []))
         except Exception:
             self.state_valid = False
             logging.error("Live state is corrupted; entries blocked")
@@ -385,6 +540,7 @@ class BingxSorokafinLiveBot:
                     "positions": {key: asdict(value) for key, value in self.positions.items()},
                     "pending": {key: asdict(value) for key, value in self.pending.items()},
                     "cooldowns": self.cooldowns,
+                    "reconciled_trade_ids": sorted(self.reconciled_trade_ids),
                 },
                 indent=2,
             ),
@@ -437,6 +593,83 @@ class BingxSorokafinLiveBot:
             price_step=price_step,
             max_quantity=float(limits.get("max") or 1000000.0),
         )
+
+    def _log_position(self, position: LivePosition, action: str, quantity: float, exit_price="", pnl="", state: str = ""):
+        combination = position.combination
+        append_csv_log(
+            self.settings.log_file,
+            {
+                "time_utc": datetime.now(timezone.utc).isoformat(),
+                "symbol": position.symbol,
+                "timeframe": combination.get("timeframe", ""),
+                "model": (combination.get("strategy") or {}).get("model", ""),
+                "action": action,
+                "direction": position.direction,
+                "quantity": quantity,
+                "entry_price": position.entry_price,
+                "exit_price": exit_price,
+                "sl": position.stop,
+                "tp": position.target if position.target is not None else "",
+                "pnl_usdt": pnl,
+                "balance": self.balance,
+                "state": state,
+            },
+        )
+
+    def _fetch_atr(self, combination: LiveCombination, period: int = 14) -> float:
+        try:
+            interval = {"M15": "15m", "H1": "1h", "H4": "4h"}[combination.timeframe]
+            rows = self.exchange.fetch_ohlcv(normalize(combination.symbol), interval, limit=period + 2)
+            if len(rows) < period + 1:
+                return 0.0
+            frame = pd.DataFrame(rows, columns=["timestamp", "open", "high", "low", "close", "volume"])
+            frame["timestamp"] = pd.to_datetime(frame["timestamp"], unit="ms", utc=True)
+            frame = frame.drop_duplicates("timestamp", keep="last").sort_values("timestamp").set_index("timestamp")
+            minutes = {"M15": 15, "H1": 60, "H4": 240}[combination.timeframe]
+            now = pd.Timestamp.now(tz="UTC")
+            frame = frame[frame.index + pd.Timedelta(minutes=minutes) <= now]
+            if len(frame) < period + 1:
+                return 0.0
+            previous_close = frame["close"].shift(1)
+            true_range = pd.concat(
+                [
+                    frame["high"] - frame["low"],
+                    (frame["high"] - previous_close).abs(),
+                    (frame["low"] - previous_close).abs(),
+                ],
+                axis=1,
+            ).max(axis=1)
+            return float(true_range.tail(period).mean())
+        except Exception:
+            return 0.0
+
+    def _update_trailing_stop(self, position: LivePosition, combination: LiveCombination) -> bool:
+        if not position.partial_done or self.settings.trail_atr_mult <= 0:
+            return False
+        atr = self._fetch_atr(combination)
+        if atr <= 0:
+            return False
+        try:
+            ticker = self.exchange.fetch_ticker(position.symbol)
+            current_price = float(ticker["bid"] if position.direction == "LONG" else ticker["ask"])
+        except Exception:
+            return False
+        if self.settings.trail_activation_atr * atr > 0:
+            profit_distance = current_price - position.entry_price if position.direction == "LONG" else position.entry_price - current_price
+            if profit_distance < self.settings.trail_activation_atr * atr:
+                return False
+        spec = self._spec(position.symbol)
+        if position.direction == "LONG":
+            candidate = round_to_step(max(position.entry_price, current_price - self.settings.trail_atr_mult * atr), spec.price_step)
+            if candidate <= position.stop or candidate >= current_price:
+                return False
+        else:
+            candidate = round_to_step(min(position.entry_price, current_price + self.settings.trail_atr_mult * atr), spec.price_step)
+            if candidate >= position.stop or candidate <= current_price:
+                return False
+        position.stop = candidate
+        position.last_trail_update = datetime.now(timezone.utc).isoformat()
+        return True
 
     def enter(self, combination: LiveCombination, signal_index: int, frame: pd.DataFrame):
         signals = prepare_signals(frame, combination.strategy)[0]
@@ -533,7 +766,7 @@ class BingxSorokafinLiveBot:
             self.state_valid = False
             return False
         position_id = f"{combination.coin}:{combination.timeframe}:{time.time_ns()}"
-        self.positions[position_id] = LivePosition(
+        live_position = LivePosition(
             position_id=position_id,
             combination=asdict(combination),
             symbol=normalize(combination.symbol),
@@ -544,21 +777,12 @@ class BingxSorokafinLiveBot:
             volume=contracts,
             remaining_volume=contracts,
             entry_time=datetime.now(timezone.utc).isoformat(),
+            entry_order_id=str(order.get("id") or ""),
+            registered_pnl_usdt=0.0,
         )
+        self.positions[position_id] = live_position
         self._save_state()
-        append_csv_log(
-            self.settings.log_file,
-            {
-                "time_utc": datetime.now(timezone.utc).isoformat(),
-                "symbol": combination.symbol,
-                "model": combination.strategy.model,
-                "action": "OPEN",
-                "direction": direction,
-                "quantity": contracts,
-                "entry_price": entry,
-                "state": "ACTIVE",
-            },
-        )
+        self._log_position(live_position, "OPEN", contracts, state="ACTIVE")
         return True
 
     def _reconcile_pending(self):
@@ -595,9 +819,224 @@ class BingxSorokafinLiveBot:
                 self.state_valid = False
                 self._save_state()
 
+    @staticmethod
+    def _history_timestamp(value) -> int:
+        if value is None:
+            return 0
+        if isinstance(value, (int, float)):
+            numeric = float(value)
+            return int(numeric if numeric > 1e12 else numeric * 1000)
+        return int(pd.Timestamp(value).timestamp() * 1000)
+
+    @staticmethod
+    def _execution_side(execution: dict) -> str:
+        value = str(execution.get("side") or execution.get("positionSide") or "").lower()
+        if value in {"buy", "long"}:
+            return "buy"
+        if value in {"sell", "short"}:
+            return "sell"
+        return ""
+
+    def _call_history(self, method_name: str, symbol: str, since: int) -> list:
+        method = getattr(self.exchange, method_name, None)
+        if method is None:
+            return []
+        try:
+            return method(symbol, since=since, limit=1000) or []
+        except TypeError:
+            try:
+                return method(since=since, limit=1000) or []
+            except Exception:
+                return []
+        except Exception:
+            return []
+
+    def _fetch_position_executions(self, position: LivePosition) -> list[dict]:
+        symbol = normalize(position.symbol)
+        try:
+            entry_time = pd.Timestamp(position.entry_time)
+            since = int((entry_time - pd.Timedelta(days=1)).timestamp() * 1000)
+        except Exception:
+            since = 0
+        executions = []
+        for trade in self._call_history("fetch_my_trades", symbol, since):
+            trade_symbol = trade.get("symbol")
+            if trade_symbol and normalize(trade_symbol) != symbol:
+                continue
+            side = self._execution_side(trade)
+            amount = float(trade.get("amount") or trade.get("filled") or trade.get("quantity") or 0)
+            price = float(trade.get("price") or trade.get("average") or 0)
+            if side not in {"buy", "sell"} or amount <= 0 or price <= 0:
+                continue
+            timestamp = self._history_timestamp(trade.get("timestamp") or trade.get("datetime") or trade.get("time"))
+            order_id = str(trade.get("order") or trade.get("orderId") or trade.get("order_id") or trade.get("id") or "")
+            execution_id = str(trade.get("id") or order_id or f"{timestamp}:{side}:{price}:{amount}")
+            executions.append(
+                {
+                    "id": execution_id,
+                    "order_id": order_id,
+                    "timestamp": timestamp,
+                    "side": side,
+                    "amount": amount,
+                    "price": price,
+                    "fee": trade.get("fee") or {},
+                }
+            )
+        if executions:
+            return sorted(executions, key=lambda item: item["timestamp"])
+        for order in self._call_history("fetch_closed_orders", symbol, since):
+            if str(order.get("status") or "closed").lower() not in {"closed", "filled"}:
+                continue
+            order_symbol = order.get("symbol")
+            if order_symbol and normalize(order_symbol) != symbol:
+                continue
+            side = self._execution_side(order)
+            amount = float(order.get("filled") or order.get("amount") or 0)
+            price = float(order.get("average") or order.get("price") or 0)
+            if side not in {"buy", "sell"} or amount <= 0 or price <= 0:
+                continue
+            timestamp = self._history_timestamp(order.get("lastTradeTimestamp") or order.get("timestamp") or order.get("datetime"))
+            order_id = str(order.get("id") or "")
+            executions.append(
+                {
+                    "id": order_id or f"{timestamp}:{side}:{price}:{amount}",
+                    "order_id": order_id,
+                    "timestamp": timestamp,
+                    "side": side,
+                    "amount": amount,
+                    "price": price,
+                    "fee": order.get("fee") or {},
+                }
+            )
+        return sorted(executions, key=lambda item: item["timestamp"])
+
+    def _execution_fee_usdt(self, execution: dict, spec: InstrumentSpec) -> float:
+        fee = execution.get("fee") or {}
+        cost = fee.get("cost")
+        currency = str(fee.get("currency") or "USDT").upper()
+        if cost is not None and currency in {"USDT", "VST"}:
+            return abs(float(cost))
+        notional = execution["price"] * execution["amount"] * spec.contract_size
+        return notional * self.settings.execution.taker_fee_bps / 10000
+
+    def _match_position_history(self, position: LivePosition, executions: list[dict]):
+        if not executions:
+            return None
+        entry_side = "buy" if position.direction == "LONG" else "sell"
+        exit_side = "sell" if position.direction == "LONG" else "buy"
+        ordered = sorted(executions, key=lambda item: item["timestamp"])
+        candidates = []
+        if position.entry_order_id:
+            candidates = [
+                index
+                for index, execution in enumerate(ordered)
+                if execution["side"] == entry_side and execution["order_id"] == position.entry_order_id
+            ]
+        if not candidates:
+            try:
+                entry_time = self._history_timestamp(position.entry_time)
+            except Exception:
+                return None
+            spec = self._spec(position.symbol)
+            price_tolerance = max(spec.price_step, abs(position.entry_price) * 1e-8)
+            quantity_tolerance = max(spec.min_quantity, position.volume * 1e-6)
+            candidates = [
+                index
+                for index, execution in enumerate(ordered)
+                if execution["side"] == entry_side
+                and abs(execution["price"] - position.entry_price) <= price_tolerance
+                and abs(execution["amount"] - position.volume) <= quantity_tolerance
+                and execution["timestamp"] >= entry_time - 300000
+            ]
+        if len(candidates) != 1:
+            return None
+        entry_index = candidates[0]
+        next_entry = next(
+            (index for index in range(entry_index + 1, len(ordered)) if ordered[index]["side"] == entry_side),
+            len(ordered),
+        )
+        segment = ordered[entry_index + 1 : next_entry]
+        if any(execution["side"] not in {entry_side, exit_side} for execution in segment):
+            return None
+        exits = [execution for execution in segment if execution["side"] == exit_side]
+        if not exits:
+            return None
+        spec = self._spec(position.symbol)
+        quantity_tolerance = max(spec.min_quantity, position.volume * 1e-6)
+        entry = ordered[entry_index]
+        if abs(entry["amount"] - position.volume) > quantity_tolerance:
+            return None
+        if abs(sum(execution["amount"] for execution in exits) - position.volume) > quantity_tolerance:
+            return None
+        entry_notional = entry["price"] * entry["amount"] * spec.contract_size
+        exit_notional = sum(execution["price"] * execution["amount"] * spec.contract_size for execution in exits)
+        gross = exit_notional - entry_notional if position.direction == "LONG" else entry_notional - exit_notional
+        fees = sum(self._execution_fee_usdt(execution, spec) for execution in [entry, *exits])
+        exit_quantity = sum(execution["amount"] for execution in exits)
+        return {
+            "net_pnl": gross - fees,
+            "exit_price": exit_notional / (exit_quantity * spec.contract_size),
+            "entry_trade": entry,
+            "exit_trades": exits,
+        }
+
+    def _reconcile_closed_position(self, position: LivePosition) -> bool:
+        match = self._match_position_history(position, self._fetch_position_executions(position))
+        if match is None:
+            self.state_valid = False
+            logging.error("Could not reconcile %s from exchange history; position retained and entries blocked", position.symbol)
+            return False
+        registered = position.registered_pnl_usdt
+        if registered is None:
+            if position.partial_done:
+                self.state_valid = False
+                logging.error("Partial position %s has no registered PnL baseline; reconciliation blocked", position.position_id)
+                return False
+            registered = 0.0
+        delta = match["net_pnl"] - registered
+        trade_ids = {
+            f"{position.symbol}:{match['entry_trade']['id']}",
+            *(f"{position.symbol}:{execution['id']}" for execution in match["exit_trades"]),
+        }
+        new_trade_ids = trade_ids - self.reconciled_trade_ids
+        try:
+            if new_trade_ids and abs(delta) > 1e-9:
+                self.risk.register_pnl(delta, pd.Timestamp.now(tz="UTC"))
+            position.registered_pnl_usdt = match["net_pnl"]
+            self.reconciled_trade_ids.update(new_trade_ids)
+        except Exception:
+            self.state_valid = False
+            logging.exception("Could not register reconciled PnL for %s", position.symbol)
+            return False
+        self._log_position(
+            position,
+            "RECONCILED_CLOSE",
+            position.remaining_volume,
+            match["exit_price"],
+            delta,
+            "CLOSED",
+        )
+        del self.positions[position.position_id]
+        self._save_state()
+        return True
+
+    def _reconcile_closed_positions(self):
+        for position_id, position in list(self.positions.items()):
+            try:
+                _, contracts, _ = get_position(self.exchange, position.symbol, position.direction)
+            except Exception:
+                self.state_valid = False
+                logging.exception("Could not fetch position %s during reconciliation", position.symbol)
+                continue
+            if contracts <= 0:
+                self._reconcile_closed_position(position)
+            else:
+                position.remaining_volume = contracts
+        self._save_state()
+
     def _register_close_pnl(self, position: LivePosition, exit_price: float, closed_quantity: float):
         if closed_quantity <= 0 or position.volume <= 0:
-            return
+            return 0.0
         spec = self._spec(position.symbol)
         sign = 1 if position.direction == "LONG" else -1
         gross = sign * (exit_price - position.entry_price) * closed_quantity * spec.contract_size
@@ -607,7 +1046,11 @@ class BingxSorokafinLiveBot:
         spread = (entry_notional + exit_notional) * self.settings.execution.spread_bps / 10000
         slippage = exit_notional * self.settings.execution.exit_slippage_bps / 10000
         net = gross - fees - spread - slippage
+        if position.registered_pnl_usdt is None:
+            position.registered_pnl_usdt = 0.0
+        position.registered_pnl_usdt += net
         self.risk.register_pnl(net, pd.Timestamp.now(tz="UTC"))
+        return net
 
     def _close_or_partial(self, position: LivePosition, reason: str):
         if reason == "TP1" and not position.partial_done and position.remaining_volume >= 2 * self._spec(position.symbol).min_quantity:
@@ -617,70 +1060,61 @@ class BingxSorokafinLiveBot:
             except Exception:
                 logging.exception("Partial close failed for %s", position.symbol)
                 return
-            exit_price = float(info.get("average") or info.get("price") or position.entry_price)
-            self._register_close_pnl(position, exit_price, partial)
-            remaining_side, remaining, _ = get_position(self.exchange, position.symbol, position.direction)
+            exit_price = float(info.get("average") or info.get("price") or 0)
+            if exit_price <= 0:
+                self.state_valid = False
+                logging.error("Partial close for %s has no execution price; entries blocked", position.symbol)
+                return
+            pnl = self._register_close_pnl(position, exit_price, partial)
+            _, remaining, _ = get_position(self.exchange, position.symbol, position.direction)
             if remaining <= 0:
                 residual = max(position.remaining_volume - partial, 0.0)
                 self._register_close_pnl(position, exit_price, residual)
                 del self.positions[position.position_id]
+                state = "CLOSED"
             else:
                 position.partial_done = True
                 position.remaining_volume = remaining
                 position.stop = position.entry_price
                 position.target = None
                 position.stage = "BREAKEVEN"
+                state = position.stage
             self._save_state()
-            append_csv_log(
-                self.settings.log_file,
-                {
-                    "time_utc": datetime.now(timezone.utc).isoformat(),
-                    "symbol": position.symbol,
-                    "model": position.combination["strategy"]["model"],
-                    "action": "PARTIAL_80",
-                    "direction": position.direction,
-                    "quantity": partial,
-                    "entry_price": position.entry_price,
-                    "state": position.stage,
-                },
-            )
+            self._log_position(position, "PARTIAL_80", partial, exit_price, pnl, state)
             return
-        try:
-            ticker = self.exchange.fetch_ticker(position.symbol)
-            exit_price = float(ticker["bid"] if position.direction == "LONG" else ticker["ask"])
-        except Exception:
-            exit_price = position.entry_price
         closed_quantity = position.remaining_volume
-        if flatten_symbol(self.exchange, position.symbol, position.direction, self.hedge_mode):
-            self._register_close_pnl(position, exit_price, closed_quantity)
-            del self.positions[position.position_id]
-            self._save_state()
-            append_csv_log(
-                self.settings.log_file,
-                {
-                    "time_utc": datetime.now(timezone.utc).isoformat(),
-                    "symbol": position.symbol,
-                    "model": position.combination["strategy"]["model"],
-                    "action": reason,
-                    "direction": position.direction,
-                    "quantity": position.remaining_volume,
-                    "entry_price": position.entry_price,
-                    "state": "CLOSED",
-                },
-            )
+        try:
+            info = close_market(self.exchange, position.symbol, position.direction, closed_quantity, self.hedge_mode)
+        except Exception:
+            logging.exception("Close failed for %s", position.symbol)
+            return
+        _, remaining, _ = get_position(self.exchange, position.symbol, position.direction)
+        if remaining > 0:
+            self.state_valid = False
+            logging.error("Close for %s left %s contracts; entries blocked", position.symbol, remaining)
+            return
+        exit_price = float(info.get("average") or info.get("price") or 0)
+        if exit_price <= 0:
+            if self._reconcile_closed_position(position):
+                return
+            self.state_valid = False
+            logging.error("Close for %s has no execution price; entries blocked", position.symbol)
+            return
+        pnl = self._register_close_pnl(position, exit_price, closed_quantity)
+        del self.positions[position.position_id]
+        self._save_state()
+        self._log_position(position, reason, closed_quantity, exit_price, pnl, "CLOSED")
 
     def _manage_positions(self):
         for position_id, position in list(self.positions.items()):
-            _, contracts, _ = get_position(self.exchange, position.symbol, position.direction)
+            try:
+                _, contracts, _ = get_position(self.exchange, position.symbol, position.direction)
+            except Exception:
+                self.state_valid = False
+                logging.exception("Could not fetch position %s", position.symbol)
+                continue
             if contracts <= 0:
-                try:
-                    ticker = self.exchange.fetch_ticker(position.symbol)
-                    exit_price = float(ticker["bid"] if position.direction == "LONG" else ticker["ask"])
-                except Exception:
-                    exit_price = position.entry_price
-                self._register_close_pnl(position, exit_price, position.remaining_volume)
-                del self.positions[position_id]
-                self._save_state()
+                self._reconcile_closed_position(position)
                 continue
             position.remaining_volume = contracts
             ticker = self.exchange.fetch_ticker(position.symbol)
@@ -693,13 +1127,17 @@ class BingxSorokafinLiveBot:
                 elif targeted:
                     self._close_or_partial(position, "TP1")
             else:
+                combination = self._combination_for_position(position)
+                self._update_trailing_stop(position, combination)
                 stopped = close_price <= position.stop if position.direction == "LONG" else close_price >= position.stop
                 if stopped:
-                    self._close_or_partial(position, "BREAKEVEN_SL")
+                    reason = "TRAILING_SL" if position.stop != position.entry_price else "BREAKEVEN_SL"
+                    self._close_or_partial(position, reason)
         self._save_state()
 
     def reconcile_on_start(self):
         self._reconcile_pending()
+        self._reconcile_closed_positions()
         self._manage_positions()
 
     def flatten_all(self):
@@ -713,7 +1151,7 @@ class BingxSorokafinLiveBot:
             del self.pending[pending_id]
         for position_id, position in list(self.positions.items()):
             if flatten_symbol(self.exchange, position.symbol, position.direction, self.hedge_mode):
-                del self.positions[position_id]
+                self._reconcile_closed_position(position)
             else:
                 self.state_valid = False
                 logging.error("Emergency flatten failed for %s; state retained", position.symbol)

@@ -19,14 +19,18 @@ Execution assumptions are explicit: 2 bps Maker fee for limit fills, 5 bps Taker
 
 ## Live safety
 
-`live.py` starts with `DEFAULT_PORTFOLIO = []`. A non-empty portfolio is allowed only when every entry has explicit OOS approval, at least five round trips, positive net PnL/expectancy, PF > 1, max DD <= 6%, and positive results in every outer fold. Fold-specific walk-forward winners are not automatically deployed: a single fixed configuration must also pass a separate holdout on unseen data. An empty or corrupted-state portfolio blocks entries.
+`live.py` contains six explicitly requested demo combinations (LINK H1/H4, ETH M15, BTC H1, XRP H1 and NEAR H1). They are enabled only in sandbox/demo mode. Every entry still requires explicit OOS approval, at least five round trips, positive net PnL/expectancy, PF > 1, max DD <= 6%, and positive results in every outer fold. These research results are not a guarantee of future performance.
 
-- `USE_SANDBOX=True` is the default. Real USDT trading requires both `USE_SANDBOX=False` and explicit `ALLOW_LIVE_TRADING=True`.
+Real USDT trading requires `USE_SANDBOX=False`, `ALLOW_LIVE_TRADING=True` and `BINGX_REAL_PORTFOLIO_APPROVED=True` after a separate fixed-configuration holdout on unseen data. The approval flag is intentionally not set by the research workflow. An empty or corrupted-state portfolio blocks entries.
+
+- `USE_SANDBOX=True` is the default. Real USDT trading requires `USE_SANDBOX=False`, explicit `ALLOW_LIVE_TRADING=True` and the separate `BINGX_REAL_PORTFOLIO_APPROVED=True` holdout approval.
 - API keys and optional Telegram settings are read from `~/.env`; `.env` is never stored in the repository.
 - Entries require ccxt BingX atomic `create_order_with_take_profit_and_stop_loss`; unsupported exchanges fail closed.
 - One-Way/Hedge mode is detected, with `HEDGE_MODE` available as an explicit override.
 - Risk controls include 0.75–1.0% stop-based risk, at most three positions, 2.5% daily loss and 6% total drawdown locks; weaker live limits are rejected. Resting orders expire after 180 minutes by default.
-- Position/pending state is stored atomically in JSON outside the repository; trades are logged to CSV outside the repository.
-- Partial close and breakeven management are programmatic. Exchange-specific protection behavior must be verified in demo before any real deployment.
+- Position/pending state is stored atomically in JSON outside the repository; trades are logged to `Desktop/bingx_sorokafin_trades.csv` outside the repository using 14 semicolon-separated columns. Legacy CSV files are preserved with a `.legacy` suffix during schema migration.
+- Closed positions are reconciled from matched `fetch_my_trades` or `fetch_closed_orders` executions, including actual fees where supplied. Missing or ambiguous history fails closed instead of estimating PnL from the current ticker; reconciliation is idempotent across restarts.
+- Hedge mode configures leverage separately for LONG and SHORT. One-Way mode uses `BOTH`.
+- After the 80% TP1 partial close, the residual 20% moves to breakeven and can use closed-bar ATR trailing (`BINGX_TRAIL_ATR_MULT=1.0`, activation `BINGX_TRAIL_ACTIVATION_ATR=1.5`) without moving the stop through the entry price.
 
-No real orders were placed during research or testing. No strategy profitability is guaranteed; demo and out-of-sample validation plus explicit approval are required before real-money use.
+No real orders were placed during research or testing. No strategy profitability is guaranteed; demo and out-of-sample validation plus explicit approval are required before real-money use. Exchange-specific SL/TP behavior after programmatic trailing must be verified in demo before any real deployment.
