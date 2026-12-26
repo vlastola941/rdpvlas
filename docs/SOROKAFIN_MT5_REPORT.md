@@ -13,9 +13,9 @@ Research only. No profitability or future performance is guaranteed. Public prox
 - Signals use closed bars only. Market entries fill at the next open. Limit entries are valid only when placed on the correct side of the signal close. Existing positions are managed starting on the bar after entry; if SL and TP are both touched in one OHLC bar, SL is assumed first.
 - Walk-forward selection uses an inner 70/30 split of each outer training window. Outer validation never selects parameters. Fixed holdout rows are supplementary, not a substitute for walk-forward results.
 
-## MT5 EA v2.20 overrides
+## MT5 EA v2.30 overrides
 
-The Python research rules above retain their original 80/20 exits and full-wave Liquidity target for comparability with the published studies. The MT5 EA v2.20 exposes `InpPartialCloseRatio` (60% default) for EA-managed partial exits and `InpLiquidityRewardMultiple` (1.5 default) for the Liquidity first target. It also uses a fixed `ACCOUNT_BALANCE` peak for total drawdown, daily equity for daily loss, optional server-session and EMA filters, system `iATR` tick trailing, CSV event logging and account-scoped `GlobalVariableSet` risk-state persistence. These EA changes require a fresh MT5 tick test; the historical Python results are not represented as v2.20 backtest results.
+The Python research rules above retain their original 80/20 exits and full-wave Liquidity target for comparability with the published studies. The MT5 EA v2.30 retains the v2.20 risk, logging and persistence controls and adds `InpPartialBeBufferATR=0.25` for the Liquidity remainder after TP1. The buffered stop is not moved to breakeven until `TrailOne` observes a further 0.5 ATR favorable move from the TP1 execution price. The EA also exposes `InpLiquidityMinRR=1.25`, uses body entry by default, and narrows the pending-order session to 08:00–19:00 server time. The supplied fresh tester report motivates these changes but is not a backtest of this v2.30 source; a new MT5 tick test is required.
 
 ## Results
 

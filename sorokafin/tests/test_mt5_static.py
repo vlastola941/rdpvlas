@@ -9,16 +9,34 @@ def source_text() -> str:
     return SOURCE.read_text(encoding="utf-8")
 
 
-def test_v220_liquidity_reward_and_partial_close_controls():
+def test_v230_liquidity_defaults_and_rr_filter():
     text = source_text()
-    assert '#property version "2.20"' in text
+    assert '#property version "2.30"' in text
+    assert "input bool InpLiquidityUseWick = false;" in text
     assert "input double InpLiquidityImpulseATR = 1.5;" in text
     assert "input double InpLiquidityRewardMultiple = 1.5;" in text
     assert "input double InpPartialCloseRatio = 0.60;" in text
+    assert "input double InpLiquidityMinRR = 1.25;" in text
+    assert "input int InpSessionStartHour = 8;" in text
+    assert "input int InpSessionEndHour = 19;" in text
     assert "double target_offset = wave_height * InpLiquidityRewardMultiple;" in text
-    assert "g_liquidity_pending_info.target_offset = target_offset;" in text
+    assert "target_offset / MathAbs(entry_limit - stop) < InpLiquidityMinRR" in text
     assert text.count("ClosePartialPosition(ticket, volume * InpPartialCloseRatio)") == 3
     assert "volume * 0.8" not in text
+
+
+def test_liquidity_partial_buffer_delays_breakeven_arming():
+    text = source_text()
+    assert "input double InpPartialBeBufferATR = 0.25;" in text
+    assert "entry - direction * InpPartialBeBufferATR * atr" in text
+    assert "partial_price = close_price;" in text
+    assert "partial_atr = atr;" in text
+    assert "be_ready = false;" in text
+    assert "partial_price + direction * 0.5 * position_atr" in text
+    assert "MathMax(g_liquidity_positions[i].entry, candidate)" in text
+    assert "MathMin(g_liquidity_positions[i].entry, candidate)" in text
+    liquidity = text.split("void ManageLiquidityPositions()", 1)[1].split("void TrailOne()", 1)[0]
+    assert "g_liquidity_positions[i].stop = g_liquidity_positions[i].entry;" not in liquidity
 
 
 def test_risk_drawdown_uses_balance_peak_and_daily_loss_uses_equity():
@@ -34,8 +52,6 @@ def test_risk_drawdown_uses_balance_peak_and_daily_loss_uses_equity():
 def test_session_and_trend_filters_protect_order_submission():
     text = source_text()
     assert "input bool InpUseSessionFilter = true;" in text
-    assert "input int InpSessionStartHour = 7;" in text
-    assert "input int InpSessionEndHour = 21;" in text
     assert "input int InpTrendEmaPeriod = 100;" in text
     assert "TimeToStruct(TimeCurrent(), server_time)" in text
     assert "if(InpTrendEmaPeriod <= 0) return true;" in text
@@ -59,7 +75,7 @@ def test_tick_atr_trailing_csv_persistence_and_object_retention():
     assert "input int InpMaxVisualObjects = 10;" in text
     assert "input double InpTrailThrottleSec = 2.5;" in text
     assert "void TrimSorokafinObjects()" in text
-    assert "if(kept > InpMaxVisualObjects) ObjectDelete" in text
+    assert "if(kept > InpMaxVisualObjects) ObjectDelete(0, name);" in text
     assert "InpTrailThrottleSec" in text
     on_tick = text.split("void OnTick()", 1)[1]
     assert "TrailOne();" in on_tick
@@ -69,6 +85,12 @@ def test_mt5_api_compatibility_constraints():
     text = source_text()
     assert "HistoryDealGetTicket(i);" in text
     assert not re.search(r"HistoryDealGetTicket\s*\([^)]*,", text)
+    assert "PositionSelectByTicket(ticket)" in text
+    assert "PositionSelect(" not in text
+    assert "ObjectDelete(0, name);" in text
+    assert "ObjectDelete(0, name, 0)" not in text
+    assert "TIME_DATE | TIME_MINUTES" in text
+    assert not re.search(r"\bTIME_MINUTE\b", text)
     for mode in ("ORDER_FILLING_IOC", "ORDER_FILLING_FOK", "ORDER_FILLING_RETURN"):
         assert mode in text
     for signature in re.findall(r"\b(?:void|bool|int|double|string)\s+\w+\s*\([^)]*\)", text, re.S):
