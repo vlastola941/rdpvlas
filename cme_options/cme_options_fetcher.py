@@ -6,12 +6,18 @@ import json
 import os
 import tempfile
 import time
+import urllib.error
 import urllib.request
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from pathlib import Path
 from typing import Any, Callable
+
+try:
+    import curl_cffi.requests
+except ImportError:
+    curl_cffi = None
 
 
 JsonFetcher = Callable[[str, int], Any]
@@ -25,6 +31,7 @@ PRODUCTS = {
     "USDCAD": {"cme_id": "48", "cme_code": "6C", "base": "USD", "quote": "CAD", "invert": True, "step": 0.0025, "fallback": 1.4440, "digits": 5},
     "XAUUSD": {"cme_id": "437", "cme_code": "GC", "base": "XAU", "quote": "USD", "invert": False, "step": 10.0, "fallback": 3670.0, "digits": 2},
 }
+ETF_TICKERS = {"EURUSD": "FXE", "GBPUSD": "FXB", "USDCAD": "FXC", "XAUUSD": "GLD"}
 
 HEADERS = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
@@ -37,6 +44,24 @@ MONTH_CODES = "FGHJKMNQUVXZ"
 
 class CmeDataError(RuntimeError):
     pass
+
+
+class HttpStatusError(CmeDataError):
+    def __init__(self, status: int, url: str):
+        self.status = status
+        self.status_code = status
+        self.url = url
+        super().__init__(f"HTTP {status} for {url}")
+
+
+def is_http_403(exc: BaseException) -> bool:
+    response = getattr(exc, "response", None)
+    for candidate in (exc, response):
+        if candidate is None:
+            continue
+        if any(getattr(candidate, attr, None) == 403 for attr in ("status", "status_code", "code")):
+            return True
+    return False
 
 
 @dataclass(frozen=True)
@@ -74,12 +99,36 @@ class CmeLevels:
 
 
 def fetch_json(url: str, timeout: int = 10) -> Any:
-    request = urllib.request.Request(url, headers=HEADERS)
-    with urllib.request.urlopen(request, timeout=timeout) as response:
-        status = getattr(response, "status", 200)
+    if curl_cffi is not None:
+        try:
+            response = curl_cffi.requests.get(url, impersonate="chrome124", headers=HEADERS, timeout=timeout)
+        except Exception as exc:
+            response_object = getattr(exc, "response", None)
+            status = getattr(exc, "status_code", None) or getattr(response_object, "status_code", None)
+            if status is not None:
+                raise HttpStatusError(int(status), url) from exc
+            raise
+        status = int(getattr(response, "status_code", getattr(response, "status", 200)))
         if status >= 400:
-            raise CmeDataError(f"HTTP {status} for {url}")
-        raw = response.read(4_000_000)
+            raise HttpStatusError(status, url)
+        raw = getattr(response, "content", None)
+        if raw is None:
+            raw = getattr(response, "text", "").encode("utf-8")
+        if isinstance(raw, str):
+            raw = raw.encode("utf-8")
+        if len(raw) > 4_000_000:
+            raise CmeDataError(f"response too large for {url}")
+        return json.loads(raw.decode("utf-8"))
+
+    try:
+        request = urllib.request.Request(url, headers=HEADERS)
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            status = getattr(response, "status", 200)
+            if status >= 400:
+                raise HttpStatusError(status, url)
+            raw = response.read(4_000_000)
+    except urllib.error.HTTPError as exc:
+        raise HttpStatusError(exc.code, url) from exc
     return json.loads(raw.decode("utf-8"))
 
 
@@ -323,6 +372,125 @@ def calculate_levels(call_oi: dict[Decimal, int], put_oi: dict[Decimal, int]) ->
     return best_call, best_put, best_mp, sum(call_oi.values()), sum(put_oi.values())
 
 
+def yahoo_datetime(value: Any) -> datetime | None:
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, datetime):
+        return parse_date(value)
+    try:
+        timestamp = float(value)
+    except (TypeError, ValueError):
+        return parse_date(value)
+    if timestamp > 10_000_000_000:
+        timestamp /= 1000.0
+    try:
+        return datetime.fromtimestamp(timestamp, timezone.utc)
+    except (OverflowError, OSError, ValueError):
+        return None
+
+
+def select_yahoo_option(data: Any, now: datetime) -> tuple[dict[str, Any], dict[str, Any], datetime]:
+    chain = first(data, ("optionChain",)) if isinstance(data, dict) else None
+    if not isinstance(chain, dict):
+        raise CmeDataError("invalid Yahoo option chain response")
+    result = first(chain, ("result",))
+    if not isinstance(result, list) or not result or not isinstance(result[0], dict):
+        raise CmeDataError("Yahoo option chain has no result")
+    root = result[0]
+    options = first(root, ("options",), [])
+    if not isinstance(options, list):
+        raise CmeDataError("Yahoo option chain has no options")
+    candidates: list[tuple[datetime, dict[str, Any]]] = []
+    for option in options:
+        if not isinstance(option, dict):
+            continue
+        quotations = first(option, ("quotations",), [])
+        if not isinstance(quotations, list) or not quotations:
+            continue
+        expiration = yahoo_datetime(first(option, ("expirationDate", "expiration_date", "expiration")))
+        if expiration is None or expiration.date() < now.date():
+            continue
+        candidates.append((expiration, option))
+    if not candidates:
+        raise CmeDataError("Yahoo option chain has no unexpired quotations")
+    expiration, selected = min(candidates, key=lambda item: item[0])
+    return root, selected, expiration
+
+
+def fetch_yahoo_chart_price(etf_ticker: str, fetcher: JsonFetcher) -> Decimal:
+    url = f"{YHOO_HOST}/v8/finance/chart/{etf_ticker}?interval=1h&range=1d"
+    data = fetcher(url, 8)
+    try:
+        meta = data["chart"]["result"][0]["meta"]
+    except (KeyError, IndexError, TypeError) as exc:
+        raise CmeDataError(f"invalid Yahoo chart response for {etf_ticker}") from exc
+    price = to_decimal(meta.get("regularMarketPrice"))
+    if price is None or price <= 0:
+        raise CmeDataError(f"Yahoo chart has no positive price for {etf_ticker}")
+    return price
+
+
+def fetch_yahoo_etf_oi(
+    symbol: str,
+    spot: float | Decimal,
+    fetcher: JsonFetcher | None = None,
+    now: datetime | None = None,
+) -> CmeLevels:
+    fetcher = fetcher or fetch_json
+    now = now or datetime.now(timezone.utc)
+    if now.tzinfo is None:
+        now = now.replace(tzinfo=timezone.utc)
+    etf_ticker = ETF_TICKERS.get(symbol)
+    if etf_ticker is None:
+        raise CmeDataError(f"no Yahoo ETF mapping for {symbol}")
+    spot_decimal = to_decimal(spot)
+    if spot_decimal is None or spot_decimal <= 0:
+        raise CmeDataError("spot price must be positive")
+
+    data = fetcher(f"{YHOO_HOST}/v7/finance/options/{etf_ticker}", 10)
+    root, selected, expiration = select_yahoo_option(data, now)
+    etf_price = to_decimal(first(selected, ("underlyingPrice",)))
+    if etf_price is None:
+        etf_price = to_decimal(first(root, ("underlyingPrice",)))
+    if etf_price is None:
+        etf_price = fetch_yahoo_chart_price(etf_ticker, fetcher)
+    if etf_price <= 0:
+        raise CmeDataError("ETF price must be positive")
+    ratio = spot_decimal / etf_price
+
+    call_oi: dict[Decimal, int] = {}
+    put_oi: dict[Decimal, int] = {}
+    quotations = first(selected, ("quotations",), [])
+    for quotation in quotations:
+        if not isinstance(quotation, dict):
+            continue
+        strike = to_decimal(first(quotation, ("strike", "strikePrice")))
+        open_interest = parse_int(first(quotation, ("openInterest", "open_interest", "oi")))
+        if strike is None or strike <= 0 or open_interest <= 0:
+            continue
+        scaled_strike = strike * ratio
+        option_type = str(first(quotation, ("optionType", "right", "type"), "")).strip().lower()
+        if option_type in {"call", "calls", "c"}:
+            call_oi[scaled_strike] = call_oi.get(scaled_strike, 0) + open_interest
+        elif option_type in {"put", "puts", "p"}:
+            put_oi[scaled_strike] = put_oi.get(scaled_strike, 0) + open_interest
+
+    calculated = calculate_levels(call_oi, put_oi)
+    if calculated is None:
+        raise CmeDataError(f"incomplete Yahoo option chain for {etf_ticker}")
+    call_wall, put_wall, max_pain, call_total, put_total = calculated
+    return CmeLevels(
+        call_wall=call_wall,
+        put_wall=put_wall,
+        max_pain=max_pain,
+        call_oi=call_total,
+        put_oi=put_total,
+        source=f"YAHOO_ETF_{etf_ticker}",
+        expiration=expiration.strftime("%Y-%m-%d"),
+        underlying=spot_decimal,
+    )
+
+
 def reciprocal_levels(levels: CmeLevels) -> CmeLevels:
     if levels.call_wall <= 0 or levels.put_wall <= 0:
         raise CmeDataError("cannot invert non-positive walls")
@@ -338,7 +506,7 @@ def reciprocal_levels(levels: CmeLevels) -> CmeLevels:
     )
 
 
-def fetch_cme_live_oi(
+def _fetch_cme_live_oi(
     product_id: str,
     spot_ref: float | Decimal,
     step: float | Decimal,
@@ -385,6 +553,25 @@ def fetch_cme_live_oi(
         underlying=underlying,
     )
     return reciprocal_levels(levels) if invert else levels
+
+
+def fetch_cme_live_oi(
+    product_id: str,
+    spot_ref: float | Decimal,
+    step: float | Decimal,
+    fetcher: JsonFetcher | None = None,
+    invert: bool = False,
+    now: datetime | None = None,
+    symbol: str | None = None,
+) -> CmeLevels:
+    try:
+        return _fetch_cme_live_oi(product_id, spot_ref, step, fetcher=fetcher, invert=invert, now=now)
+    except Exception as exc:
+        if symbol is None:
+            symbol = next((name for name, cfg in PRODUCTS.items() if cfg["cme_id"] == str(product_id)), None)
+        if symbol is None or not is_http_403(exc):
+            raise
+        return fetch_yahoo_etf_oi(symbol, spot_ref, fetcher=fetcher, now=now)
 
 
 def format_price(value: Decimal | None, cfg: dict[str, Any]) -> str:
@@ -438,7 +625,7 @@ def update_all(
             if spot is None or (not spot.is_live and not allow_stale):
                 raise CmeDataError("live spot price unavailable")
             levels = fetch_cme_live_oi(
-                cfg["cme_id"], spot.price, cfg["step"], fetcher=fetcher, invert=cfg["invert"], now=now
+                cfg["cme_id"], spot.price, cfg["step"], fetcher=fetcher, invert=cfg["invert"], now=now, symbol=symbol
             )
             source = f"{levels.source}@{levels.expiration}"
             rows.append(

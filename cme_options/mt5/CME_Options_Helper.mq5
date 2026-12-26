@@ -3,7 +3,7 @@
 //|     CME option levels helper — research only, no trade requests   |
 //+------------------------------------------------------------------+
 #property copyright "CME Options Helper"
-#property version   "1.10"
+#property version   "1.11"
 #property strict
 #property indicator_chart_window
 #property indicator_plots 0
@@ -40,7 +40,7 @@ string CleanSymbol(string sym)
 
 bool SourceAllowed(string source)
 {
-   return StringFind(source, "CME_PUBLIC") == 0 || StringFind(source, "CME_LIVE") == 0;
+   return StringFind(source, "CME_PUBLIC") == 0 || StringFind(source, "CME_LIVE") == 0 || StringFind(source, "YAHOO_ETF") == 0;
 }
 
 void DrawLevel(string name, double price, color clr, ENUM_LINE_STYLE style, int width, string label_text)

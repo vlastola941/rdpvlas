@@ -1,5 +1,6 @@
 import csv
-from datetime import datetime, timezone
+import urllib.error
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 
 import pytest
@@ -34,6 +35,31 @@ CHAIN_DATA = {
         {"change": {"strikePrice": "1.1100"}, "callOpenInterest": 50, "putOpenInterest": 300},
     ]
 }
+
+
+def yahoo_chain(etf_price=100.0, ticker="FXE", strikes=(90, 100, 110)):
+    call_oi = (100, 200, 50)
+    put_oi = (50, 150, 300)
+    quotations = []
+    for strike, call, put in zip(strikes, call_oi, put_oi):
+        quotations.append({"strike": strike, "optionType": "call", "openInterest": call})
+        quotations.append({"strike": strike, "optionType": "put", "openInterest": put})
+    return {
+        "optionChain": {
+            "result": [
+                {
+                    "underlyingSymbol": ticker,
+                    "options": [
+                        {
+                            "expirationDate": int((NOW + timedelta(days=17)).timestamp()),
+                            "underlyingPrice": etf_price,
+                            "quotations": quotations,
+                        }
+                    ],
+                }
+            ]
+        }
+    }
 
 
 def cme_fetcher(calls):
@@ -146,6 +172,118 @@ def test_pascal_case_cme_fields_are_accepted():
     assert put_oi == {Decimal("1.1000"): 150}
 
 
+def test_fetch_json_uses_curl_cffi_when_installed(monkeypatch):
+    calls = []
+
+    class Response:
+        status_code = 200
+        content = b'{"ok": true}'
+
+    class Requests:
+        def get(self, url, impersonate, headers, timeout):
+            calls.append((url, impersonate, headers, timeout))
+            return Response()
+
+    class CurlCffi:
+        requests = Requests()
+
+    monkeypatch.setattr(subject, "curl_cffi", CurlCffi())
+    assert subject.fetch_json("https://www.cmegroup.com/test", 7) == {"ok": True}
+    assert calls == [("https://www.cmegroup.com/test", "chrome124", subject.HEADERS, 7)]
+
+
+def test_fetch_json_normalizes_curl_and_urllib_403(monkeypatch):
+    class Response:
+        status_code = 403
+        content = b""
+
+    class Requests:
+        def get(self, url, impersonate, headers, timeout):
+            return Response()
+
+    class CurlCffi:
+        requests = Requests()
+
+    monkeypatch.setattr(subject, "curl_cffi", CurlCffi())
+    with pytest.raises(subject.HttpStatusError) as curl_error:
+        subject.fetch_json("https://www.cmegroup.com/test")
+    assert curl_error.value.status == 403
+
+    monkeypatch.setattr(subject, "curl_cffi", None)
+
+    def forbidden(request, timeout):
+        raise urllib.error.HTTPError(request.full_url, 403, "Forbidden", {}, None)
+
+    monkeypatch.setattr(subject.urllib.request, "urlopen", forbidden)
+    with pytest.raises(subject.HttpStatusError) as urllib_error:
+        subject.fetch_json("https://www.cmegroup.com/test")
+    assert urllib_error.value.status == 403
+
+
+def test_cme_403_falls_back_to_yahoo_etf_and_scales_strikes():
+    calls = []
+
+    def fake_fetch(url, timeout):
+        calls.append(url)
+        if "cmegroup.com" in url:
+            raise subject.HttpStatusError(403, url)
+        if url == "https://query1.finance.yahoo.com/v7/finance/options/FXE":
+            return yahoo_chain()
+        raise AssertionError(f"unexpected URL: {url}")
+
+    levels = subject.fetch_cme_live_oi("58", 1.1, 0.0025, fetcher=fake_fetch, now=NOW)
+    assert calls[1] == "https://query1.finance.yahoo.com/v7/finance/options/FXE"
+    assert levels.call_wall == Decimal("1.1")
+    assert levels.put_wall == Decimal("1.21")
+    assert levels.max_pain == Decimal("1.1")
+    assert levels.call_oi == 350
+    assert levels.put_oi == 500
+    assert levels.source == "YAHOO_ETF_FXE"
+    assert levels.underlying == Decimal("1.1")
+
+
+def test_cme_non_403_error_does_not_use_yahoo_fallback():
+    calls = []
+
+    def fake_fetch(url, timeout):
+        calls.append(url)
+        raise subject.HttpStatusError(404, url)
+
+    with pytest.raises(subject.HttpStatusError):
+        subject.fetch_cme_live_oi("58", 1.1, 0.0025, fetcher=fake_fetch, now=NOW)
+    assert len(calls) == 1
+
+
+def test_yahoo_fallback_scales_usdcad_in_spot_terms():
+    def fake_fetch(url, timeout):
+        assert url == "https://query1.finance.yahoo.com/v7/finance/options/FXC"
+        return yahoo_chain(etf_price=0.68, ticker="FXC", strikes=(0.67, 0.68, 0.69))
+
+    levels = subject.fetch_yahoo_etf_oi("USDCAD", Decimal("1.36"), fetcher=fake_fetch, now=NOW)
+    assert levels.call_wall == Decimal("1.36")
+    assert levels.put_wall == Decimal("1.38")
+    assert levels.max_pain == Decimal("1.36")
+    assert levels.underlying == Decimal("1.36")
+
+
+def test_update_all_writes_yahoo_source_after_cme_403(tmp_path, monkeypatch):
+    monkeypatch.setattr(subject, "PRODUCTS", {"EURUSD": subject.PRODUCTS["EURUSD"]})
+
+    def fake_fetch(url, timeout):
+        if "EURUSD=X" in url:
+            return {"chart": {"result": [{"meta": {"regularMarketPrice": 1.1, "regularMarketTime": 1}}]}}
+        if "cmegroup.com" in url:
+            raise subject.HttpStatusError(403, url)
+        if url == "https://query1.finance.yahoo.com/v7/finance/options/FXE":
+            return yahoo_chain()
+        raise AssertionError(f"unexpected URL: {url}")
+
+    rows = subject.update_all(tmp_path / "cme_levels.csv", fetcher=fake_fetch, now=NOW)
+    assert rows[0][3] == "1.10000"
+    assert rows[0][4] == "1.21000"
+    assert rows[0][9].startswith("YAHOO_ETF_FXE@")
+
+
 def test_invalid_cme_response_does_not_create_grid_levels():
     def failed_fetch(url, timeout):
         raise OSError("offline")
@@ -190,9 +328,10 @@ def test_update_all_marks_failures_without_fabricated_levels(tmp_path, monkeypat
 
 def test_mt5_helper_static_safety_checks():
     source = (subject.Path(__file__).parents[1] / "mt5" / "CME_Options_Helper.mq5").read_text(encoding="utf-8")
-    assert '#property version   "1.10"' in source
+    assert '#property version   "1.11"' in source
     assert 'FileOpen("cme_levels.csv"' in source
     assert "SourceAllowed(source)" in source
+    assert 'StringFind(source, "YAHOO_ETF") == 0' in source
     assert "StringToTime(updated)" in source
     assert "ObjectMove(0, lbl, 0, t, price)" in source
     assert "MathAbs(call_wall - bid)" in source
