@@ -1,12 +1,12 @@
 #property copyright "Sorokafin Models research EA"
-#property version "2.30"
+#property version "2.20"
 #property strict
 
 #include <Trade/Trade.mqh>
 
 input group "=== Models ==="
-input bool InpEnableCross = true;
-input bool InpEnableCube = true;
+input bool InpEnableCross = false;
+input bool InpEnableCube = false;
 input bool InpEnableLiquidity = true;
 input bool InpEnableReversal = false;
 input bool InpCrossEntryUseOpen = false;
@@ -29,15 +29,13 @@ input double InpLiquidityStopBufferATR = 0.25;
 input int InpLiquidityMaxWaitBars = 12;
 input double InpLiquidityTrailATR = 1.5;
 input double InpPartialCloseRatio = 0.60;
-input double InpPartialBeBufferATR = 0.25;
-input double InpLiquidityMinRR = 1.25;
 input ENUM_TIMEFRAMES InpTimeframe = PERIOD_H1;
 input int InpAtrPeriod = 14;
 
 input group "=== Filters ==="
 input bool InpUseSessionFilter = true;
-input int InpSessionStartHour = 8;
-input int InpSessionEndHour = 19;
+input int InpSessionStartHour = 7;
+input int InpSessionEndHour = 21;
 input int InpTrendEmaPeriod = 100;
 
 input group "=== Logging / Visual ==="
@@ -48,7 +46,7 @@ input group "=== Risk ==="
 input double InpRiskPercent = 1.0;
 input double InpMaxSpreadPoints = 50.0;
 input double InpMaxDailyLossPct = 2.0;
-input double InpMaxDrawdownPct = 10.0;
+input double InpMaxDrawdownPct = 20.0;
 input int InpMaxPositions = 1;
 input ulong InpMagicNumber = 20269923;
 input int InpDeviationPoints = 30;
@@ -126,9 +124,6 @@ struct LiquidityPos
    double stop;
    double target;
    double trail;
-   double partial_price;
-   double partial_atr;
-   bool be_ready;
    double volume;
    string comment;
 };
@@ -1165,9 +1160,6 @@ void SyncLiquidityPosition()
    state.stop = g_liquidity_pending_info.stop;
    state.target = state.entry + state.direction * g_liquidity_pending_info.target_offset;
    state.trail = state.entry;
-   state.partial_price = 0.0;
-   state.partial_atr = 0.0;
-   state.be_ready = false;
    state.volume = PositionGetDouble(POSITION_VOLUME);
    state.comment = g_liquidity_pending_info.comment;
    int index = FindLiquidityIndex(ticket);
@@ -1212,27 +1204,16 @@ void ManageLiquidityPositions()
             double volume = PositionGetDouble(POSITION_VOLUME);
             if(ClosePartialPosition(ticket, volume * InpPartialCloseRatio))
             {
-               double atr = SystemATR();
-               double buffered_stop = g_liquidity_positions[i].stop;
-               if(atr > 0.0)
-               {
-                  double candidate_stop = g_liquidity_positions[i].entry - direction * InpPartialBeBufferATR * atr;
-                  if(direction > 0) buffered_stop = MathMax(g_liquidity_positions[i].stop, candidate_stop);
-                  else buffered_stop = MathMin(g_liquidity_positions[i].stop, candidate_stop);
-               }
-               WriteTradeLog("PARTIAL", g_liquidity_positions[i].comment, volume * InpPartialCloseRatio, g_liquidity_positions[i].entry, close_price, buffered_stop, g_liquidity_positions[i].target, 0.0, false);
+               WriteTradeLog("PARTIAL", g_liquidity_positions[i].comment, volume * InpPartialCloseRatio, g_liquidity_positions[i].entry, close_price, g_liquidity_positions[i].stop, g_liquidity_positions[i].target, 0.0, false);
                ulong remaining_ticket = FindPositionByComment(g_liquidity_positions[i].comment);
                if(remaining_ticket == 0) remaining_ticket = ticket;
                g_liquidity_positions[i].ticket = remaining_ticket;
                g_liquidity_positions[i].partial_done = true;
-               g_liquidity_positions[i].stop = buffered_stop;
-               g_liquidity_positions[i].trail = buffered_stop;
-               g_liquidity_positions[i].partial_price = close_price;
-               g_liquidity_positions[i].partial_atr = atr;
-               g_liquidity_positions[i].be_ready = false;
+               g_liquidity_positions[i].stop = g_liquidity_positions[i].entry;
+               g_liquidity_positions[i].trail = g_liquidity_positions[i].entry;
                g_liquidity_positions[i].target = 0.0;
                if(PositionSelectByTicket(remaining_ticket)) g_liquidity_positions[i].volume = PositionGetDouble(POSITION_VOLUME);
-               trade.PositionModify(remaining_ticket, buffered_stop, 0.0);
+               trade.PositionModify(remaining_ticket, g_liquidity_positions[i].entry, 0.0);
             }
             else
             {
@@ -1274,15 +1255,6 @@ void TrailOne()
       int direction = g_liquidity_positions[i].direction;
       double price = direction > 0 ? bid : ask;
       if(price <= 0.0) continue;
-      double position_atr = g_liquidity_positions[i].partial_atr > 0.0 ? g_liquidity_positions[i].partial_atr : atr;
-      if(g_liquidity_positions[i].partial_atr <= 0.0) g_liquidity_positions[i].partial_atr = position_atr;
-      if(g_liquidity_positions[i].partial_price <= 0.0) g_liquidity_positions[i].partial_price = price;
-      if(!g_liquidity_positions[i].be_ready)
-      {
-         double activation_price = g_liquidity_positions[i].partial_price + direction * 0.5 * position_atr;
-         if(direction > 0 ? price < activation_price : price > activation_price) continue;
-         g_liquidity_positions[i].be_ready = true;
-      }
       double candidate = direction > 0 ? price - atr * InpLiquidityTrailATR : price + atr * InpLiquidityTrailATR;
       if(direction > 0) candidate = MathMax(g_liquidity_positions[i].entry, candidate);
       else candidate = MathMin(g_liquidity_positions[i].entry, candidate);
@@ -1311,7 +1283,6 @@ void HandleLiquidityConfirmation(bool short_setup, MqlRates &rates[])
    double buffer = InpLiquidityStopBufferATR * atr;
    double stop = short_setup ? impulse_high + buffer : impulse_low - buffer;
    double target_offset = wave_height * InpLiquidityRewardMultiple;
-   if(MathAbs(entry_limit - stop) <= 0.0 || target_offset / MathAbs(entry_limit - stop) < InpLiquidityMinRR) return;
    double target = entry_limit + direction * target_offset;
    double current = direction > 0 ? SymbolInfoDouble(_Symbol, SYMBOL_ASK) : SymbolInfoDouble(_Symbol, SYMBOL_BID);
    if(direction > 0 ? entry_limit >= current : entry_limit <= current) return;
@@ -1407,8 +1378,7 @@ int OnInit()
       InpCubeMaxWaitBars < 1 || InpLiquidityImpulseATR <= 0.0 || InpLiquidityRewardMultiple <= 0.0 ||
       InpLiquidityFractalBars < 1 || InpLiquidityFractalBars > 50 || InpLiquidityStopBufferATR < 0.0 ||
       InpLiquidityMaxWaitBars < 1 || InpLiquidityTrailATR < 0.0 || InpPartialCloseRatio <= 0.0 ||
-      InpPartialCloseRatio >= 1.0 || InpPartialBeBufferATR < 0.0 || InpLiquidityMinRR <= 0.0 ||
-      InpSessionStartHour < 0 || InpSessionStartHour > 23 ||
+      InpPartialCloseRatio >= 1.0 || InpSessionStartHour < 0 || InpSessionStartHour > 23 ||
       InpSessionEndHour < 0 || InpSessionEndHour > 23 || InpTrendEmaPeriod < 0 ||
       InpMaxVisualObjects < 1 || InpTrailThrottleSec < 0.0 || InpOrderExpiryMinutes < 1 ||
       (InpTimeframe != PERIOD_H1 && InpTimeframe != PERIOD_H4))
