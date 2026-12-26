@@ -649,6 +649,131 @@ def run_backtest(data: MarketData, signals: list[dict], params: dict, start: int
     return CoinBacktest(data, signals, params, start, end).run()
 
 
+CLUSTERS = {
+    "BTC": "majors",
+    "ETH": "majors",
+    "SOL": "alts",
+    "BNB": "alts",
+    "LINK": "alts",
+    "ADA": "alts",
+    "DOGE": "memes",
+    "HYPE": "alts",
+    "AVAX": "alts",
+}
+
+
+class PortfolioBacktest:
+    def __init__(self, datas: dict[str, MarketData], signals: dict[str, list[dict]], params: dict, start: int, end: int):
+        self.datas = datas
+        self.coins = [coin for coin in COIN_SYMBOLS if coin in datas]
+        self.engines = {
+            coin: CoinBacktest(datas[coin], signals[coin], params, start, end)
+            for coin in self.coins
+        }
+        self.start = start
+        self.end = end
+        self.equity = INITIAL_EQUITY
+        self.day_start_equity = self.equity
+        self.current_day = datas[self.coins[0]].m15.index[start].date()
+        self.sl_streak = 0
+        self.records: list[dict] = []
+        self.curve: list[tuple[pd.Timestamp, float]] = []
+        self.seen_counts = {coin: 0 for coin in self.coins}
+        self.position_ids: dict[tuple[str, int], int] = {}
+        self.next_position_id = 1
+
+    def _collect_records(self):
+        for coin in self.coins:
+            engine = self.engines[coin]
+            new_records = engine.records[self.seen_counts[coin]:]
+            self.seen_counts[coin] = len(engine.records)
+            for record in new_records:
+                key = (coin, int(record["position_id"]))
+                if key not in self.position_ids:
+                    self.position_ids[key] = self.next_position_id
+                    self.next_position_id += 1
+                item = dict(record)
+                item["position_id"] = self.position_ids[key]
+                self.records.append(item)
+                self.equity += item["pnl"]
+                reason = item["reason"]
+                if reason.startswith("SL") or reason == "BE_SL":
+                    self.sl_streak += 1
+                elif reason in {"TP", "TP2"}:
+                    self.sl_streak = 0
+
+    def _sync_engines(self):
+        for engine in self.engines.values():
+            engine.equity = self.equity
+            engine.day_start_equity = self.day_start_equity
+            engine.sl_streak = self.sl_streak
+
+    def _cluster_count(self, coin: str, side: str) -> int:
+        cluster = CLUSTERS.get(coin, coin)
+        count = 0
+        for other, engine in self.engines.items():
+            if CLUSTERS.get(other, other) != cluster:
+                continue
+            if engine.active is not None and engine.active.signal["side"] == side:
+                count += 1
+            if engine.pending is not None and engine.pending.signal["side"] == side:
+                count += 1
+        return count
+
+    def _allowed(self, coin: str, side: str) -> bool:
+        owned = sum(1 for engine in self.engines.values() if engine.active is not None or engine.pending is not None)
+        if owned >= 2 or self._cluster_count(coin, side) >= 1:
+            return False
+        if self.sl_streak >= 3 or self.day_start_equity <= 0:
+            return False
+        return (self.day_start_equity - self.equity) / self.day_start_equity < 0.03
+
+    def run(self) -> dict:
+        reference = self.datas[self.coins[0]].m15
+        for index in range(self.start, self.end):
+            timestamp = reference.index[index]
+            for coin in self.coins:
+                engine = self.engines[coin]
+                engine._accrue_funding(timestamp)
+                engine._process_active(index)
+                if engine.active is None:
+                    engine._process_pending(index)
+            self._collect_records()
+            if timestamp.date() != self.current_day:
+                self.current_day = timestamp.date()
+                self.day_start_equity = self.equity
+                self.sl_streak = 0
+                for engine in self.engines.values():
+                    engine._new_day(timestamp)
+            self._sync_engines()
+            for coin in self.coins:
+                engine = self.engines[coin]
+                signal = engine.signals.get(index)
+                if signal is not None and self._allowed(coin, signal["side"]):
+                    engine._maybe_signal(index)
+            self.curve.append((timestamp, self.equity))
+        last = self.end - 1
+        for coin in self.coins:
+            engine = self.engines[coin]
+            if engine.active is not None:
+                engine._close(float(engine.data.m15.iloc[last]["close"]), engine.active.remaining_quantity, "END_OF_DATA", last)
+            engine.pending = None
+        self._collect_records()
+        if self.curve:
+            self.curve[-1] = (self.curve[-1][0], self.equity)
+        return {"metrics": summarize_records(self.records, self.curve), "records": self.records, "curve": self.curve}
+
+
+def metrics_from_records(records: list[dict]) -> dict:
+    ordered = sorted(records, key=lambda record: record["exit_time"])
+    curve = []
+    equity = INITIAL_EQUITY
+    for record in ordered:
+        equity += record["pnl"]
+        curve.append((record["exit_time"], equity))
+    return summarize_records(ordered, curve)
+
+
 def make_folds(total_bars: int) -> list[dict]:
     initial_train = min(40 * 96, total_bars // 2)
     remaining = total_bars - initial_train
@@ -741,6 +866,87 @@ def run_coin_study(coin: str, cache_dir: str | Path, refresh: bool = False) -> d
     }
 
 
+def prepare_coin_study(coin: str, cache_dir: str | Path, refresh: bool = False):
+    data = load_market_data(COIN_SYMBOLS[coin], cache_dir)
+    signals = {}
+    rejects = {}
+    for name, params in PARAMETER_SETS.items():
+        signals[name], rejects[name] = generate_signals(data, params, cache_dir, refresh=refresh)
+    return coin, data, signals, rejects
+
+
+def run_portfolio_study(cache_dir: str | Path, jobs: int = 1, refresh: bool = False) -> list[dict]:
+    if jobs <= 1:
+        prepared = [prepare_coin_study(coin, cache_dir, refresh) for coin in COIN_SYMBOLS]
+    else:
+        from concurrent.futures import ProcessPoolExecutor
+        with ProcessPoolExecutor(max_workers=jobs) as executor:
+            futures = [executor.submit(prepare_coin_study, coin, cache_dir, refresh) for coin in COIN_SYMBOLS]
+            prepared = [future.result() for future in futures]
+    datas = {coin: data for coin, data, _, _ in prepared}
+    signal_sets = {
+        name: {coin: signals[name] for coin, _, signals, _ in prepared}
+        for name in PARAMETER_SETS
+    }
+    rejects = {coin: reject for coin, _, _, reject in prepared}
+    total_bars = len(next(iter(datas.values())).m15)
+    folds = make_folds(total_bars)
+    coin_folds = {coin: [] for coin in COIN_SYMBOLS}
+    coin_oos_records = {coin: [] for coin in COIN_SYMBOLS}
+    for fold in folds:
+        train_results = {
+            name: PortfolioBacktest(datas, signal_sets[name], params, 0, fold["train_end"]).run()
+            for name, params in PARAMETER_SETS.items()
+        }
+        selected = select_parameter(train_results)
+        oos = PortfolioBacktest(datas, signal_sets[selected], PARAMETER_SETS[selected], fold["oos_start"], fold["oos_end"]).run()
+        for coin in COIN_SYMBOLS:
+            symbol = COIN_SYMBOLS[coin]
+            train_metrics = {
+                name: metrics_from_records([record for record in result["records"] if record["symbol"] == symbol])
+                for name, result in train_results.items()
+            }
+            oos_coin_records = [record for record in oos["records"] if record["symbol"] == symbol]
+            coin_folds[coin].append({
+                **fold,
+                "oos_start_time": str(datas[coin].m15.index[fold["oos_start"]]),
+                "oos_end_time": str(datas[coin].m15.index[fold["oos_end"] - 1] + pd.Timedelta(minutes=15)),
+                "selected": selected,
+                "train": train_metrics,
+                "oos": metrics_from_records(oos_coin_records),
+            })
+            coin_oos_records[coin].extend(namespace_records(oos_coin_records, fold["fold"]))
+    results = []
+    for coin in COIN_SYMBOLS:
+        records = sorted(coin_oos_records[coin], key=lambda record: record["exit_time"])
+        metrics = metrics_from_records(records)
+        positive_folds = all(fold["oos"]["net_pnl_usdt"] > 0 for fold in coin_folds[coin])
+        qualified = bool(
+            metrics["round_trips"] >= 5
+            and metrics["net_pnl_usdt"] > 0
+            and metrics["profit_factor"] > 1.2
+            and metrics["max_drawdown_pct"] <= 6.0
+            and positive_folds
+        )
+        loss_reasons: dict[str, float] = {}
+        for record in records:
+            if record["pnl"] < 0:
+                reason = record["reason"]
+                loss_reasons[reason] = loss_reasons.get(reason, 0.0) - record["pnl"]
+        results.append({
+            "coin": coin,
+            "symbol": COIN_SYMBOLS[coin],
+            "folds": coin_folds[coin],
+            "oos": metrics,
+            "qualified": qualified,
+            "reject_stats": rejects[coin],
+            "loss_reasons": loss_reasons,
+            "bars": len(datas[coin].m15),
+            "funding_events": len(datas[coin].funding),
+        })
+    return results
+
+
 def run_study(cache_dir: str | Path, jobs: int = 1, refresh: bool = False) -> list[dict]:
     if jobs <= 1:
         return [run_coin_study(coin, cache_dir, refresh) for coin in COIN_SYMBOLS]
@@ -767,6 +973,7 @@ def write_report(results: list[dict], output: str | Path):
         "- Costs: Maker 2 bps, Taker 5 bps, slippage 3 bps per entry/exit, spread assumption 1 bps per entry/exit.",
         "- Signed 8h funding is accrued on remaining notional; positive rate is a cost for longs and revenue for shorts.",
         "- Execution is next-bar; limit fills require a touch; market fills at next open; SL-first is assumed when stop and target are both touched.",
+        "- Joint portfolio simulation enforces two owned open/pending positions and one same-side position per cluster; coin rows are slices of that joint OOS run.",
         "- Spread is an explicit research assumption, not order-book measurement. No real orders or credentials were used.",
         "",
         "## Strict OOS filter",
@@ -824,7 +1031,7 @@ def main():
     parser.add_argument("--jobs", type=int, default=1)
     parser.add_argument("--refresh", action="store_true")
     args = parser.parse_args()
-    results = run_study(args.cache_dir, jobs=args.jobs, refresh=args.refresh)
+    results = run_portfolio_study(args.cache_dir, jobs=args.jobs, refresh=args.refresh)
     write_report(results, args.output)
     print(json.dumps({"qualified": [item["coin"] for item in results if item["qualified"]], "output": args.output}, ensure_ascii=False))
 

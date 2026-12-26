@@ -6,6 +6,8 @@ from msr_bot.research import (
     InstrumentSpec,
     MarketData,
     OpenPosition,
+    PendingOrder,
+    PortfolioBacktest,
     generate_signals,
     make_folds,
     namespace_records,
@@ -115,3 +117,35 @@ def test_oos_position_ids_are_namespaced_by_fold():
     second = namespace_records([{"position_id": 1}], 2)
     assert first[0]["position_id"] == 100001
     assert second[0]["position_id"] == 200001
+
+
+def portfolio_fixture():
+    datas = {}
+    for coin in ("BTC", "ETH"):
+        data = market_data([[100, 101, 99, 100, 1]] * 4)
+        data.symbol = f"{coin}/USDT:USDT"
+        data.spec = InstrumentSpec(data.symbol, min_quantity=0.001, quantity_step=0.001, price_step=0.01)
+        datas[coin] = data
+    return PortfolioBacktest(datas, {"BTC": [], "ETH": []}, {}, 0, 4)
+
+
+def test_portfolio_enforces_cluster_and_owned_capacity():
+    portfolio = portfolio_fixture()
+    pending = PendingOrder(signal=signal(), quantity=1, created_index=0, entry_mode="market", entry_price=100)
+    portfolio.engines["BTC"].pending = pending
+    assert not portfolio._allowed("ETH", "BUY")
+    assert portfolio._allowed("ETH", "SELL")
+    portfolio.engines["ETH"].pending = PendingOrder(signal=signal(), quantity=1, created_index=0, entry_mode="market", entry_price=100)
+    assert not portfolio._allowed("BTC", "SELL")
+
+
+def test_portfolio_collects_shared_equity_once():
+    portfolio = portfolio_fixture()
+    portfolio.engines["BTC"].records.append({"position_id": 1, "pnl": 10.0, "reason": "TP"})
+    portfolio._collect_records()
+    assert portfolio.equity == 10010.0
+    assert portfolio.records[0]["position_id"] == 1
+    portfolio._sync_engines()
+    assert portfolio.engines["BTC"].equity == 10010.0
+    portfolio._collect_records()
+    assert portfolio.equity == 10010.0
