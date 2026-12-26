@@ -11,9 +11,18 @@ from pathlib import Path
 import pandas as pd
 import requests
 
-from .config import ExecutionConfig, InstrumentSpec, RiskConfig, StrategyConfig
+from .config import (
+    DERIBIT_DEFAULT_CACHE_TTL_SECONDS,
+    DERIBIT_DEFAULT_MIN_REWARD_R,
+    DERIBIT_DEFAULT_WALL_ATR,
+    ExecutionConfig,
+    InstrumentSpec,
+    RiskConfig,
+    StrategyConfig,
+)
 from .data import precision_step
-from .models import prepare_signals
+from .deribit_options import DeribitOptionsFetcher, calculate_hybrid_signal, deribit_filter_allowed
+from .models import Signal, prepare_signals
 from .risk import RiskManager, calculate_position_size, round_to_step
 
 
@@ -49,16 +58,21 @@ class LiveCombination:
     fold_count: int
     max_drawdown_pct: float
     oos_approved: bool = True
+    research_only: bool = False
 
     def __post_init__(self):
+        if self.timeframe not in {"M15", "H1", "H4"}:
+            raise ValueError("invalid live timeframe")
+        if self.research_only:
+            if self.oos_approved or self.coin not in {"BTC", "ETH"} or self.timeframe != "H1":
+                raise ValueError("invalid research-only Deribit combination")
+            return
         if not self.oos_approved:
             raise ValueError("live combinations require explicit OOS approval")
         if self.round_trips < 5 or self.net_pnl_usdt <= 0 or self.profit_factor <= 1 or self.max_drawdown_pct > 6:
             raise ValueError("combination does not meet the strict OOS filter")
         if self.fold_count < 1 or self.positive_folds != self.fold_count:
             raise ValueError("combination must be positive in every outer fold")
-        if self.timeframe not in {"M15", "H1", "H4"}:
-            raise ValueError("invalid live timeframe")
 
 
 DEFAULT_PORTFOLIO: list[LiveCombination] = [
@@ -165,6 +179,36 @@ DEFAULT_PORTFOLIO: list[LiveCombination] = [
 ]
 
 
+def _deribit_hybrid_combination(coin: str) -> LiveCombination:
+    return LiveCombination(
+        coin=coin,
+        symbol=f"{coin}/USDT:USDT",
+        timeframe="H1",
+        strategy=StrategyConfig(model="combined", cube_entry_mode="market", liquidity_entry_mode="market"),
+        net_pnl_usdt=0.0,
+        profit_factor=0.0,
+        round_trips=0,
+        positive_folds=0,
+        fold_count=0,
+        max_drawdown_pct=0.0,
+        oos_approved=False,
+        research_only=True,
+    )
+
+
+def deribit_hybrid_combinations() -> list[LiveCombination]:
+    return [_deribit_hybrid_combination("BTC"), _deribit_hybrid_combination("ETH")]
+
+
+def portfolio_for_settings(settings) -> list[LiveCombination]:
+    configurations = list(DEFAULT_PORTFOLIO)
+    if settings.enable_deribit_hybrid:
+        if not settings.use_sandbox:
+            raise RuntimeError("Deribit hybrid combinations are demo/VST research only")
+        configurations.extend(deribit_hybrid_combinations())
+    return configurations
+
+
 @dataclass
 class LiveSettings:
     api_key: str = ""
@@ -184,6 +228,18 @@ class LiveSettings:
     telegram_chat_id: str = ""
     trail_atr_mult: float = 1.0
     trail_activation_atr: float = 1.5
+    use_deribit_filter: bool = True
+    enable_deribit_hybrid: bool = True
+    deribit_cache_seconds: int = DERIBIT_DEFAULT_CACHE_TTL_SECONDS
+    deribit_wall_atr: float = DERIBIT_DEFAULT_WALL_ATR
+    deribit_min_reward_r: float = DERIBIT_DEFAULT_MIN_REWARD_R
+    deribit_timeout: float = 10.0
+
+    def __post_init__(self):
+        if self.deribit_cache_seconds < 1 or self.deribit_timeout <= 0:
+            raise ValueError("invalid Deribit cache or timeout")
+        if self.deribit_wall_atr < 0 or self.deribit_min_reward_r <= 0:
+            raise ValueError("invalid Deribit filter parameters")
 
 
 @dataclass
@@ -261,6 +317,16 @@ def load_live_settings(require_credentials: bool = True) -> LiveSettings:
     trail_activation_atr = float(os.getenv("BINGX_TRAIL_ACTIVATION_ATR", "1.5"))
     if trail_atr_mult < 0 or trail_activation_atr < 0:
         raise RuntimeError("ATR trailing settings cannot be negative")
+    use_deribit_filter = env_flag("BINGX_USE_DERIBIT_FILTER", True)
+    enable_deribit_hybrid = env_flag("BINGX_ENABLE_DERIBIT_HYBRID", use_sandbox)
+    deribit_cache_seconds = int(os.getenv("BINGX_DERIBIT_CACHE_SECONDS", str(DERIBIT_DEFAULT_CACHE_TTL_SECONDS)))
+    deribit_wall_atr = float(os.getenv("BINGX_DERIBIT_WALL_ATR", str(DERIBIT_DEFAULT_WALL_ATR)))
+    deribit_min_reward_r = float(os.getenv("BINGX_DERIBIT_MIN_REWARD_R", str(DERIBIT_DEFAULT_MIN_REWARD_R)))
+    deribit_timeout = float(os.getenv("BINGX_DERIBIT_TIMEOUT", "10"))
+    if deribit_cache_seconds < 1 or deribit_timeout <= 0 or deribit_wall_atr < 0 or deribit_min_reward_r <= 0:
+        raise RuntimeError("Invalid Deribit cache, timeout, wall ATR or reward settings")
+    if not use_sandbox and enable_deribit_hybrid:
+        raise RuntimeError("Deribit hybrid combinations are demo/VST research only")
     return LiveSettings(
         api_key=api_key,
         secret_key=secret_key,
@@ -278,6 +344,12 @@ def load_live_settings(require_credentials: bool = True) -> LiveSettings:
         telegram_chat_id=os.getenv("TG_CHAT_ID", "").strip(),
         trail_atr_mult=trail_atr_mult,
         trail_activation_atr=trail_activation_atr,
+        use_deribit_filter=use_deribit_filter,
+        enable_deribit_hybrid=enable_deribit_hybrid,
+        deribit_cache_seconds=deribit_cache_seconds,
+        deribit_wall_atr=deribit_wall_atr,
+        deribit_min_reward_r=deribit_min_reward_r,
+        deribit_timeout=deribit_timeout,
     )
 
 
@@ -369,6 +441,12 @@ def wait_for_order(exchange, order: dict, symbol: str, timeout: float = 10.0) ->
     return info
 
 
+def _order_params(hedge_mode: bool, direction: str, reduce_only: bool = False) -> dict:
+    if hedge_mode:
+        return {"positionSide": direction}
+    return {"reduceOnly": True} if reduce_only else {}
+
+
 def create_protected_order(
     exchange,
     symbol: str,
@@ -382,32 +460,46 @@ def create_protected_order(
     direction: str,
     reduce_only: bool = False,
 ) -> dict:
-    method = getattr(exchange, "create_order_with_take_profit_and_stop_loss", None)
-    if method is None:
-        raise RuntimeError("Exchange does not support atomic SL/TP; entry blocked")
     normalized = normalize(symbol)
-    params = {}
-    if hedge_mode:
-        params["positionSide"] = direction
-    if reduce_only:
-        params["reduceOnly"] = True
-    return method(
-        normalized,
-        order_type,
-        side,
-        amount,
-        price,
-        takeProfit=take_profit,
-        stopLoss=stop_loss,
-        params=params,
-    )
+    params = _order_params(hedge_mode, direction, reduce_only)
+    method = getattr(exchange, "create_order_with_take_profit_and_stop_loss", None)
+    if method is not None:
+        try:
+            return method(
+                normalized,
+                order_type,
+                side,
+                amount,
+                price,
+                takeProfit=take_profit,
+                stopLoss=stop_loss,
+                params=params,
+            )
+        except NotImplementedError:
+            logging.warning("Atomic SL/TP is unavailable; using BingX STOP_MARKET/TAKE_PROFIT_MARKET fallback")
+        except Exception:
+            logging.exception("Atomic protected entry failed; entry blocked to avoid duplicate orders")
+            raise
+    fallback_params = dict(params)
+    fallback_params["STOP_MARKET"] = {
+        "stopLossPrice": stop_loss,
+        "price": stop_loss,
+        "workingType": "MARK_PRICE",
+    }
+    fallback_params["TAKE_PROFIT_MARKET"] = {
+        "takeProfitPrice": take_profit,
+        "price": take_profit,
+        "workingType": "MARK_PRICE",
+    }
+    fallback_method = getattr(exchange, "create_order", None)
+    if fallback_method is None:
+        raise RuntimeError("Exchange does not support protected entries; entry blocked")
+    return fallback_method(normalized, order_type, side, amount, price, params=fallback_params)
 
 
 def close_market(exchange, symbol: str, direction: str, amount: float, hedge_mode: bool) -> dict:
     side = "sell" if direction == "LONG" else "buy"
-    params = {"reduceOnly": True}
-    if hedge_mode:
-        params["positionSide"] = direction
+    params = _order_params(hedge_mode, direction, reduce_only=True)
     normalized = normalize(symbol)
     quantity = exchange.amount_to_precision(normalized, amount)
     order = exchange.create_order(normalized, "market", side, quantity, params=params)
@@ -461,15 +553,21 @@ def notify(settings: LiveSettings, title: str, text: str):
 
 
 class BingxSorokafinLiveBot:
-    def __init__(self, exchange, configurations: list[LiveCombination], settings: LiveSettings, hedge_mode: bool = False):
+    def __init__(self, exchange, configurations: list[LiveCombination], settings: LiveSettings, hedge_mode: bool = False, deribit_fetcher=None):
         if not settings.use_sandbox and (not settings.allow_live_trading or not settings.real_portfolio_approved):
             raise RuntimeError("Real trading requires explicit trading and fixed-holdout portfolio approval")
+        if not settings.use_sandbox and any(combination.research_only for combination in configurations):
+            raise RuntimeError("Research-only Deribit combinations cannot be used in real trading")
         if not 0.75 <= settings.risk_config.risk_percent <= 1.0 or settings.risk_config.max_positions > 3 or settings.risk_config.max_daily_loss_pct > 2.5 or settings.risk_config.max_drawdown_pct > 6.0:
             raise ValueError("Live risk settings exceed mandatory limits")
         self.exchange = exchange
         self.configurations = list(configurations)
         self.settings = settings
         self.hedge_mode = hedge_mode
+        self.deribit = deribit_fetcher or DeribitOptionsFetcher(
+            cache_ttl_seconds=settings.deribit_cache_seconds,
+            timeout=settings.deribit_timeout,
+        )
         self.entries_enabled = bool(self.configurations)
         self.state_valid = True
         self.cooldowns: dict[str, float] = {}
@@ -671,22 +769,73 @@ class BingxSorokafinLiveBot:
         position.last_trail_update = datetime.now(timezone.utc).isoformat()
         return True
 
+    def _deribit_levels(self, coin: str):
+        if coin not in {"BTC", "ETH"}:
+            return None
+        try:
+            return self.deribit.get_levels(coin)
+        except Exception as exc:
+            logging.warning("Deribit %s request failed (%s); levels withheld", coin, type(exc).__name__)
+            return None
+
+    def _deribit_filter_allows(self, combination: LiveCombination, direction: str, price: float, atr: float) -> bool:
+        if combination.coin not in {"BTC", "ETH"} or not self.settings.use_deribit_filter:
+            return True
+        levels = self._deribit_levels(combination.coin)
+        if levels is None:
+            logging.warning("Deribit filter has no fresh levels for %s; entry blocked", combination.coin)
+            return False
+        return deribit_filter_allowed(levels, direction, price, atr, self.settings.deribit_wall_atr)
+
+    def _resolve_atr(self, combination: LiveCombination, value) -> float:
+        try:
+            atr = float(value)
+            if pd.notna(atr) and atr > 0:
+                return atr
+        except (TypeError, ValueError):
+            pass
+        return self._fetch_atr(combination)
+
     def enter(self, combination: LiveCombination, signal_index: int, frame: pd.DataFrame):
-        signals = prepare_signals(frame, combination.strategy)[0]
+        signals, indicators = prepare_signals(frame, combination.strategy)
         candidates = signals.get(signal_index, [])
         if not candidates or not self._can_enter() or not self.risk.can_trade(frame.index[signal_index]):
             return False
         signal = candidates[0]
+        atr = self._resolve_atr(combination, indicators.iloc[signal_index]["atr"])
+        return self._enter_signal(combination, signal, frame, signal_index, atr)
+
+    def _enter_signal(
+        self,
+        combination: LiveCombination,
+        signal: Signal,
+        frame: pd.DataFrame,
+        signal_index: int,
+        atr: float,
+        entry_override: float | None = None,
+        target_override: float | None = None,
+        apply_deribit_filter: bool = True,
+    ) -> bool:
         row = frame.iloc[signal_index]
-        estimated_entry = signal.limit_price if signal.entry_mode == "limit" else float(row["close"])
+        estimated_entry = entry_override if entry_override is not None else (signal.limit_price if signal.entry_mode == "limit" else float(row["close"]))
         if estimated_entry is None:
             return False
+        filter_price = estimated_entry
         if signal.entry_mode == "limit":
             current = self.exchange.fetch_ticker(normalize(combination.symbol))
             if signal.direction == "LONG" and estimated_entry >= float(current["ask"]):
                 return False
             if signal.direction == "SHORT" and estimated_entry <= float(current["bid"]):
                 return False
+            filter_price = float(current["ask"] if signal.direction == "LONG" else current["bid"])
+        elif apply_deribit_filter and combination.coin in {"BTC", "ETH"}:
+            try:
+                current = self.exchange.fetch_ticker(normalize(combination.symbol))
+                filter_price = float(current["ask"] if signal.direction == "LONG" else current["bid"])
+            except Exception:
+                return False
+        if apply_deribit_filter and not self._deribit_filter_allows(combination, signal.direction, filter_price, atr):
+            return False
         spec = self._spec(combination.symbol)
         estimated_entry = round_to_step(estimated_entry, spec.price_step)
         stop = round_to_step(signal.stop, spec.price_step)
@@ -700,7 +849,10 @@ class BingxSorokafinLiveBot:
         )
         if quantity is None:
             return False
-        target = round_to_step(estimated_entry + (1 if signal.direction == "LONG" else -1) * signal.target_offset, spec.price_step)
+        target = round_to_step(
+            target_override if target_override is not None else estimated_entry + (1 if signal.direction == "LONG" else -1) * signal.target_offset,
+            spec.price_step,
+        )
         if signal.direction == "LONG" and not stop < estimated_entry < target:
             return False
         if signal.direction == "SHORT" and not target < estimated_entry < stop:
@@ -733,7 +885,7 @@ class BingxSorokafinLiveBot:
                 order_id=str(order.get("id")),
                 entry_price=estimated_entry,
                 stop=stop,
-                target_offset=signal.target_offset,
+                target_offset=signal.target_offset if target_override is None else abs(target - estimated_entry),
                 quantity=quantity,
                 created_time=datetime.now(timezone.utc).isoformat(),
             )
@@ -742,9 +894,54 @@ class BingxSorokafinLiveBot:
         info = wait_for_order(self.exchange, order, normalize(combination.symbol))
         if str(info.get("status") or "").lower() != "closed":
             return False
-        return self._activate_order(combination, signal.direction, stop, signal.target_offset, quantity, info)
+        return self._activate_order(combination, signal.direction, stop, signal.target_offset, quantity, info, target_override=target_override)
 
-    def _activate_order(self, combination: LiveCombination, direction: str, stop: float, target_offset: float, quantity: float, order: dict) -> bool:
+    def enter_deribit_hybrid(self, combination: LiveCombination, frame: pd.DataFrame) -> bool:
+        if frame.empty:
+            return False
+        if not combination.research_only or not self.settings.enable_deribit_hybrid or not self.settings.use_sandbox:
+            return False
+        if not self._can_enter() or not self.risk.can_trade(frame.index[-1]):
+            return False
+        levels = self._deribit_levels(combination.coin)
+        if levels is None:
+            return False
+        _, indicators = prepare_signals(frame, combination.strategy)
+        atr = self._resolve_atr(combination, indicators.iloc[-1]["atr"])
+        if atr <= 0:
+            return False
+        bars = frame[["open", "high", "low", "close"]].to_dict("records")
+        hybrid = calculate_hybrid_signal(
+            bars,
+            levels,
+            atr,
+            min_reward_r=self.settings.deribit_min_reward_r,
+            stop_buffer_atr=combination.strategy.cube_stop_buffer_atr,
+        )
+        if hybrid is None:
+            return False
+        signal = Signal(
+            model="combined",
+            direction=hybrid.direction,
+            entry_mode="market",
+            limit_price=None,
+            stop=hybrid.stop,
+            target_offset=abs(hybrid.target - hybrid.entry),
+            signal_index=len(frame) - 1,
+            setup_index=len(frame) - 2,
+        )
+        return self._enter_signal(
+            combination,
+            signal,
+            frame,
+            len(frame) - 1,
+            atr,
+            entry_override=hybrid.entry,
+            target_override=hybrid.target,
+            apply_deribit_filter=False,
+        )
+
+    def _activate_order(self, combination: LiveCombination, direction: str, stop: float, target_offset: float, quantity: float, order: dict, target_override: float | None = None) -> bool:
         _, contracts, position = get_position(self.exchange, combination.symbol, direction)
         if contracts <= 0:
             self.state_valid = False
@@ -756,7 +953,10 @@ class BingxSorokafinLiveBot:
         spec = self._spec(combination.symbol)
         entry = round_to_step(entry, spec.price_step)
         stop = round_to_step(stop, spec.price_step)
-        target = round_to_step(entry + (1 if direction == "LONG" else -1) * target_offset, spec.price_step)
+        target = round_to_step(
+            target_override if target_override is not None else entry + (1 if direction == "LONG" else -1) * target_offset,
+            spec.price_step,
+        )
         if direction == "LONG" and not stop < entry < target:
             flatten_symbol(self.exchange, combination.symbol, direction, self.hedge_mode)
             self.state_valid = False
@@ -1167,6 +1367,10 @@ class BingxSorokafinLiveBot:
                 frame = self._fetch_closed_frame(combination)
                 if len(frame) < max(60, combination.strategy.slow_ema + 2):
                     continue
+                if combination.research_only:
+                    if self.enter_deribit_hybrid(combination, frame):
+                        self.cooldowns[combination.coin] = time.time()
+                    continue
                 signals = prepare_signals(frame, combination.strategy)[0]
                 latest_index = len(frame) - 1
                 if latest_index not in signals:
@@ -1202,12 +1406,13 @@ def main():
     parser.add_argument("--once", action="store_true")
     args = parser.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
-    if not DEFAULT_PORTFOLIO:
-        print("No OOS-approved combinations; live entries are blocked.")
-        return
     settings = load_live_settings()
+    configurations = portfolio_for_settings(settings)
+    if not configurations:
+        print("No approved combinations; live entries are blocked.")
+        return
     exchange = create_bingx_exchange(settings)
-    bot = BingxSorokafinLiveBot(exchange, DEFAULT_PORTFOLIO, settings, detect_hedge_mode(exchange))
+    bot = BingxSorokafinLiveBot(exchange, configurations, settings, detect_hedge_mode(exchange))
     bot.reconcile_on_start()
     if args.once:
         bot.run_once()

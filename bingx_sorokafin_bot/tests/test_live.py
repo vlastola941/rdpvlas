@@ -1,9 +1,11 @@
 import csv
 from dataclasses import asdict, replace
 
+import pandas as pd
 import pytest
 
 from bingx_sorokafin_bot.config import StrategyConfig
+from bingx_sorokafin_bot.deribit_options import DeribitOptionLevels
 from bingx_sorokafin_bot.live import (
     CSV_FIELDS,
     DEFAULT_PORTFOLIO,
@@ -13,9 +15,12 @@ from bingx_sorokafin_bot.live import (
     LivePosition,
     LiveSettings,
     append_csv_log,
+    close_market,
     create_protected_order,
+    deribit_hybrid_combinations,
     load_live_settings,
     normalize,
+    portfolio_for_settings,
 )
 
 
@@ -49,7 +54,7 @@ class FakeExchange:
     def fetch_ticker(self, symbol):
         return {"bid": self.price, "ask": self.price, "last": self.price}
 
-    def create_order(self, symbol, type_, side, amount, params=None):
+    def create_order(self, symbol, type_, side, amount, price=None, params=None):
         params = params or {}
         self.orders.append({"symbol": symbol, "side": side, "amount": amount, "params": params})
         current = self.positions.get(symbol, {"positionSide": "", "contracts": 0.0, "entryPrice": 100.0})
@@ -179,8 +184,23 @@ def test_protected_order_requires_atomic_sl_tp_support():
     assert order["takeProfit"] == 110.0
     assert order["stopLoss"] == 90.0
     assert order["params"]["positionSide"] == "LONG"
+    class FallbackExchange:
+        def create_order(self, symbol, type_, side, amount, price=None, params=None):
+            return {"symbol": symbol, "type": type_, "side": side, "amount": amount, "price": price, "params": params or {}}
+
+    fallback = create_protected_order(FallbackExchange(), "BTC/USDT", "market", "buy", 1.0, None, 90.0, 110.0, True, "LONG", reduce_only=True)
+    assert fallback["params"]["positionSide"] == "LONG"
+    assert "reduceOnly" not in fallback["params"]
+    assert fallback["params"]["STOP_MARKET"]["stopLossPrice"] == 90.0
+    assert fallback["params"]["TAKE_PROFIT_MARKET"]["takeProfitPrice"] == 110.0
     with pytest.raises(RuntimeError):
         create_protected_order(object(), "BTC/USDT", "market", "buy", 1.0, None, 90.0, 110.0, False, "LONG")
+
+
+def test_hedge_close_omits_reduce_only():
+    exchange = FakeExchange()
+    close_market(exchange, "BTC/USDT", "LONG", 1.0, True)
+    assert exchange.orders[0]["params"] == {"positionSide": "LONG"}
 
 
 def test_corrupted_state_blocks_entries(tmp_path):
@@ -439,3 +459,105 @@ def test_expanded_csv_schema_and_legacy_migration(tmp_path):
     assert rows[0] == CSV_FIELDS
     assert len(rows[1]) == 14
     assert rows[1][CSV_FIELDS.index("state")] == "OPEN"
+
+
+def deribit_map():
+    return DeribitOptionLevels(
+        currency="BTC",
+        expiration_timestamp=1,
+        call_wall=110.0,
+        put_wall=90.0,
+        max_pain=100.0,
+        call_oi=350.0,
+        put_oi=500.0,
+        oi_bias="PUT_OI_GT_CALL",
+        underlying_price=100.0,
+    )
+
+
+class FakeDeribit:
+    def __init__(self, levels):
+        self.levels = levels
+
+    def get_levels(self, currency):
+        return self.levels
+
+
+def test_deribit_hybrid_portfolio_is_demo_only_and_default_six_unchanged():
+    assert len(DEFAULT_PORTFOLIO) == 6
+    demo = LiveSettings()
+    portfolio = portfolio_for_settings(demo)
+    assert len(portfolio) == 8
+    assert [item.coin for item in portfolio[-2:]] == ["BTC", "ETH"]
+    assert all(item.research_only and not item.oos_approved for item in portfolio[-2:])
+    real = LiveSettings(use_sandbox=False, allow_live_trading=True, real_portfolio_approved=True, enable_deribit_hybrid=False)
+    assert len(portfolio_for_settings(real)) == 6
+    real.enable_deribit_hybrid = True
+    with pytest.raises(RuntimeError):
+        portfolio_for_settings(real)
+
+
+def test_deribit_env_defaults_and_overrides(monkeypatch, tmp_path):
+    monkeypatch.setenv("BINGX_ENV_FILE", str(tmp_path / "missing.env"))
+    monkeypatch.setenv("BINGX_API_KEY", "test-key")
+    monkeypatch.setenv("BINGX_SECRET_KEY", "test-secret")
+    monkeypatch.setenv("USE_SANDBOX", "True")
+    monkeypatch.delenv("BINGX_USE_DERIBIT_FILTER", raising=False)
+    monkeypatch.delenv("BINGX_ENABLE_DERIBIT_HYBRID", raising=False)
+    loaded = load_live_settings()
+    assert loaded.use_deribit_filter
+    assert loaded.enable_deribit_hybrid
+    monkeypatch.setenv("BINGX_USE_DERIBIT_FILTER", "False")
+    monkeypatch.setenv("BINGX_ENABLE_DERIBIT_HYBRID", "False")
+    loaded = load_live_settings()
+    assert not loaded.use_deribit_filter
+    assert not loaded.enable_deribit_hybrid
+
+
+def test_deribit_filter_integration_fails_closed(tmp_path):
+    bot = BingxSorokafinLiveBot(
+        FakeExchange(),
+        [combination()],
+        settings(tmp_path),
+        deribit_fetcher=FakeDeribit(deribit_map()),
+    )
+    assert not bot._deribit_filter_allows(combination(), "LONG", 109.5, 2.0)
+    assert bot._deribit_filter_allows(combination(), "LONG", 100.0, 2.0)
+    bot.deribit = FakeDeribit(None)
+    assert not bot._deribit_filter_allows(combination(), "SHORT", 100.0, 2.0)
+
+
+def test_hybrid_entry_uses_levels_and_hedge_safe_fallback(tmp_path):
+    exchange = FakeExchange()
+    symbol = normalize("BTC/USDT")
+    exchange.positions[symbol] = {"symbol": symbol, "positionSide": "", "contracts": 0.0, "entryPrice": 109.0}
+    config = settings(tmp_path)
+    hybrid = deribit_hybrid_combinations()[0]
+    bot = BingxSorokafinLiveBot(
+        exchange,
+        [hybrid],
+        config,
+        hedge_mode=True,
+        deribit_fetcher=FakeDeribit(deribit_map()),
+    )
+    bot._resolve_atr = lambda combination, value: 2.0
+    frame = pd.DataFrame(
+        [
+            {"open": 108.0, "high": 109.0, "low": 105.0, "close": 108.5, "volume": 100.0}
+            for _ in range(20)
+        ],
+        index=pd.date_range("2026-01-01", periods=20, freq="1h", tz="UTC"),
+    )
+    frame.iloc[18] = {"open": 108.0, "high": 112.0, "low": 107.0, "close": 111.0, "volume": 100.0}
+    frame.iloc[19] = {"open": 111.0, "high": 112.0, "low": 105.0, "close": 109.0, "volume": 100.0}
+    assert bot.enter_deribit_hybrid(hybrid, frame)
+    params = exchange.orders[0]["params"]
+    assert params["positionSide"] == "SHORT"
+    assert "reduceOnly" not in params
+    assert params["STOP_MARKET"]["stopLossPrice"] == 113.0
+    assert params["TAKE_PROFIT_MARKET"]["takeProfitPrice"] == 100.0
+    assert len(bot.positions) == 1
+    assert next(iter(bot.positions.values())).target == 100.0
+    with (tmp_path / "trades.csv").open(encoding="utf-8") as handle:
+        rows = list(csv.reader(handle, delimiter=";"))
+    assert len(rows[0]) == 14

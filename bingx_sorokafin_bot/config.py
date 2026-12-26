@@ -1,6 +1,12 @@
 from dataclasses import dataclass
 
 
+DERIBIT_DEFAULT_CACHE_TTL_SECONDS = 900
+DERIBIT_DEFAULT_WALL_ATR = 0.5
+DERIBIT_DEFAULT_MIN_REWARD_R = 1.5
+DERIBIT_SUPPORTED_CURRENCIES = {"BTC", "ETH"}
+
+
 @dataclass(frozen=True)
 class ExecutionConfig:
     maker_fee_bps: float = 2.0
