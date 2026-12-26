@@ -1,19 +1,23 @@
 # Sorokafin Models EA for MetaTrader 5
 
-`Sorokafin_Models_EA.mq5` is a research Expert Advisor for H1 and H4 charts. It implements the three formalized candle models described in `docs/SOROKAFIN_MT5_REPORT.md`: Cross, Cube and Liquidity.
+`Sorokafin_Models_EA.mq5` is version 2.20, a research Expert Advisor for H1 and H4 charts. It implements the three formalized candle models described in `docs/SOROKAFIN_MT5_REPORT.md`: Cross, Cube and Liquidity.
 
 ## Included controls
 
 - Independent switches for Cross, Cube, Liquidity and the optional one-time Cross reversal.
-- Cross entry, SL/TP levels and a body rectangle. The initial target is 3.75R; 80% exits there and the remaining 20% moves to breakeven.
+- Cross entry, SL/TP levels and a body rectangle. The initial target is 3.75R; `InpPartialCloseRatio` (60% default) exits there and the remainder moves to breakeven.
 - Cross reversal is a fourth-candle-level limit retest with a 2.5R target and 1R stop. It is never converted into a market order when the limit is invalid.
-- Cube 1 and Cube 2 rectangles with target text. Cube stops are behind the breakout candle extreme; 80% exits at Cube 2 and the remainder moves to breakeven. ATR trailing is optional and off by default.
-- Liquidity impulse/fractal levels, body or wick entry, SL and wave-height target lines plus a body rectangle. Liquidity also uses an 80/20 exit.
+- Cube 1 and Cube 2 rectangles with target text. Cube stops are behind the breakout candle extreme; the configurable partial exit is 60% by default and the remainder moves to breakeven. ATR trailing is optional and off by default.
+- Liquidity impulse/fractal levels, body or wick entry, SL and wave-height target lines plus a body rectangle. `InpLiquidityRewardMultiple` (1.5 default) scales the first target, and `InpPartialCloseRatio` controls the partial exit. The impulse threshold remains 1.5 ATR by default.
+- Tick-based liquidity trailing through `TrailOne` and the system `iATR`; `InpLiquidityTrailATR` defaults to 1.5 and `InpTrailThrottleSec` limits modifications to 2.5 seconds by default. Cube trailing remains optional.
 - Market or limit Cube entries; Cross and Liquidity use expiry-dated pending limit orders.
+- Optional server-time session filtering for new pending orders (`InpUseSessionFilter=true`, 07:00–21:00 default) and an optional EMA trend filter (`InpTrendEmaPeriod=100`; set to 0 to disable).
 - Risk-per-trade lot sizing through `OrderCalcProfit`, volume-step normalization and broker min/max limits. Default risk is 1.0% of equity.
-- Maximum spread, daily loss (2% default), total drawdown (5% default), maximum position and unique Magic Number guards.
+- Maximum spread, daily equity loss (2% default), total drawdown (10% default), maximum position and unique Magic Number guards. Total drawdown is measured from the fixed peak of `ACCOUNT_BALANCE`; daily loss uses daily equity.
 - `SYMBOL_FILLING_MODE` selection for IOC, FOK or RETURN only.
 - Partial exits use `PositionClosePartial` on hedging accounts and an opposing reducing order on netting accounts when broker volume rules permit them.
+- Event logging to `Sorokafin_EA_Trades.csv` and numeric risk-state persistence through `GlobalVariableSet`/`GlobalVariableGet`.
+- Visual objects are trimmed to the latest `InpMaxVisualObjects` Sorokafin objects (10 by default).
 
 ## Build and test
 
@@ -25,6 +29,6 @@ A MetaEditor compiler is not available in the development sandbox. Static source
 
 ## Risk and data limitations
 
-The EA can submit real orders when attached to a live terminal. Sandbox/demo testing is strongly recommended. Calibrate spread, tick value, commission, slippage and contract specifications to the exact broker symbol. Public Yahoo proxy data used in the Python report are not certified MT5 data, and XAUUSD/USTEC results are explicitly proxy results. H4 research bars are derived from closed H1 bars.
+The EA can submit real orders when attached to a live terminal. Sandbox/demo testing is strongly recommended. Calibrate spread, tick value, commission, slippage, swaps and contract specifications to the exact broker symbol. Public Yahoo proxy data used in the Python report are not certified MT5 data, and XAUUSD/USTEC results are explicitly proxy results. H4 research bars are derived from closed H1 bars.
 
-No strategy profitability is guaranteed. Validate out-of-sample performance and risk behavior before real-money deployment.
+The supplied two-year tester results motivate these changes but are not a guarantee of future performance. Validate out-of-sample performance, session behavior, swaps and risk behavior before real-money deployment.

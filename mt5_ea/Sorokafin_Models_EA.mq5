@@ -1,5 +1,5 @@
 #property copyright "Sorokafin Models research EA"
-#property version "1.00"
+#property version "2.20"
 #property strict
 
 #include <Trade/Trade.mqh>
@@ -23,18 +23,30 @@ input double InpCubeTrailATR = 0.0;
 input int InpCubeMaxWaitBars = 12;
 input bool InpLiquidityUseWick = false;
 input double InpLiquidityImpulseATR = 1.5;
+input double InpLiquidityRewardMultiple = 1.5;
 input int InpLiquidityFractalBars = 5;
 input double InpLiquidityStopBufferATR = 0.25;
 input int InpLiquidityMaxWaitBars = 12;
-input double InpLiquidityTrailATR = 0.0;
+input double InpLiquidityTrailATR = 1.5;
+input double InpPartialCloseRatio = 0.60;
 input ENUM_TIMEFRAMES InpTimeframe = PERIOD_H1;
 input int InpAtrPeriod = 14;
+
+input group "=== Filters ==="
+input bool InpUseSessionFilter = true;
+input int InpSessionStartHour = 7;
+input int InpSessionEndHour = 21;
+input int InpTrendEmaPeriod = 100;
+
+input group "=== Logging / Visual ==="
+input int InpMaxVisualObjects = 10;
+input double InpTrailThrottleSec = 2.5;
 
 input group "=== Risk ==="
 input double InpRiskPercent = 1.0;
 input double InpMaxSpreadPoints = 50.0;
 input double InpMaxDailyLossPct = 2.0;
-input double InpMaxDrawdownPct = 5.0;
+input double InpMaxDrawdownPct = 10.0;
 input int InpMaxPositions = 1;
 input ulong InpMagicNumber = 20269923;
 input int InpDeviationPoints = 30;
@@ -137,8 +149,11 @@ bool g_reversal_used = false;
 
 datetime g_last_signal_bar = 0;
 double g_day_start_equity = 0.0;
-double g_peak_equity = 0.0;
+double g_peak_balance = 0.0;
 string g_risk_day = "";
+int g_atr_handle = INVALID_HANDLE;
+int g_ma_handle = INVALID_HANDLE;
+datetime g_last_trail_tick = 0;
 
 bool g_bear_setup = false;
 bool g_bull_setup = false;
@@ -181,55 +196,136 @@ double BodyHigh(MqlRates &rates[], int index)
    return MathMax(rates[index].open, rates[index].close);
 }
 
-double TrueRange(MqlRates &rates[], int index)
+double ReadATR(int shift)
 {
-   double previous_close = rates[index + 1].close;
-   return MathMax(rates[index].high - rates[index].low,
-                  MathMax(MathAbs(rates[index].high - previous_close), MathAbs(rates[index].low - previous_close)));
+   if(shift < 0) return 0.0;
+   if(g_atr_handle == INVALID_HANDLE)
+   {
+      g_atr_handle = iATR(_Symbol, InpTimeframe, InpAtrPeriod);
+      if(g_atr_handle == INVALID_HANDLE) return 0.0;
+   }
+   double atr[];
+   ArraySetAsSeries(atr, true);
+   if(CopyBuffer(g_atr_handle, 0, shift, 1, atr) != 1) return 0.0;
+   return atr[0] > 0.0 ? atr[0] : 0.0;
 }
 
 double GetATR(MqlRates &rates[], int index, int period)
 {
-   if(index <= 0 || period < 1) return 0.0;
-   int first = MathMax(1, index - period + 1);
-   double sum = 0.0;
-   int count = 0;
-   for(int i = first; i <= index; i++)
+   if(index <= 0 || period < 1 || period != InpAtrPeriod || ArraySize(rates) <= index) return 0.0;
+   return ReadATR(index);
+}
+
+string StateKey(string suffix)
+{
+   return StringFormat("SOROKAFIN_%I64u_%I64u_%s_%s", (ulong)InpMagicNumber, (ulong)AccountInfoInteger(ACCOUNT_LOGIN), _Symbol, suffix);
+}
+
+void SaveRiskState()
+{
+   GlobalVariableSet(StateKey("DAY_START_EQUITY"), g_day_start_equity);
+   GlobalVariableSet(StateKey("PEAK_BALANCE"), g_peak_balance);
+   GlobalVariableSet(StateKey("LAST_SIGNAL_BAR"), (double)g_last_signal_bar);
+   GlobalVariableSet(StateKey("REVERSAL_USED"), g_reversal_used ? 1.0 : 0.0);
+   datetime day = StringToTime(g_risk_day);
+   if(day > 0) GlobalVariableSet(StateKey("RISK_DAY"), (double)day);
+}
+
+void LoadRiskState()
+{
+   string key = StateKey("RISK_DAY");
+   if(GlobalVariableCheck(key)) g_risk_day = TimeToString((datetime)GlobalVariableGet(key), TIME_DATE);
+   key = StateKey("DAY_START_EQUITY");
+   if(GlobalVariableCheck(key))
    {
-      sum += TrueRange(rates, i);
-      count++;
+      double value = GlobalVariableGet(key);
+      if(value > 0.0) g_day_start_equity = value;
    }
-   return count > 0 ? sum / count : 0.0;
+   key = StateKey("PEAK_BALANCE");
+   if(GlobalVariableCheck(key))
+   {
+      double value = GlobalVariableGet(key);
+      if(value > 0.0) g_peak_balance = value;
+   }
+   key = StateKey("LAST_SIGNAL_BAR");
+   if(GlobalVariableCheck(key))
+   {
+      datetime value = (datetime)GlobalVariableGet(key);
+      if(value > 0) g_last_signal_bar = value;
+   }
+   key = StateKey("REVERSAL_USED");
+   if(GlobalVariableCheck(key)) g_reversal_used = GlobalVariableGet(key) > 0.5;
 }
 
 void ResetRiskState()
 {
    double equity = AccountInfoDouble(ACCOUNT_EQUITY);
+   double balance = AccountInfoDouble(ACCOUNT_BALANCE);
    g_day_start_equity = equity;
-   g_peak_equity = equity;
-   g_risk_day = TimeToString(TimeGMT(), TIME_DATE);
+   g_peak_balance = balance;
+   g_risk_day = TimeToString(TimeCurrent(), TIME_DATE);
 }
 
 void UpdateRiskState()
 {
    double equity = AccountInfoDouble(ACCOUNT_EQUITY);
-   string day = TimeToString(TimeGMT(), TIME_DATE);
+   double balance = AccountInfoDouble(ACCOUNT_BALANCE);
+   string day = TimeToString(TimeCurrent(), TIME_DATE);
    if(day != g_risk_day || g_day_start_equity <= 0.0)
    {
       g_risk_day = day;
       g_day_start_equity = equity;
+      SaveRiskState();
    }
-   if(g_peak_equity <= 0.0 || equity > g_peak_equity) g_peak_equity = equity;
+   if(g_peak_balance <= 0.0 || balance > g_peak_balance)
+   {
+      g_peak_balance = balance;
+      SaveRiskState();
+   }
 }
 
 bool CheckRiskLimits()
 {
    UpdateRiskState();
    double equity = AccountInfoDouble(ACCOUNT_EQUITY);
-   if(equity <= 0.0 || g_day_start_equity <= 0.0 || g_peak_equity <= 0.0) return false;
+   double balance = AccountInfoDouble(ACCOUNT_BALANCE);
+   if(equity <= 0.0 || balance <= 0.0 || g_day_start_equity <= 0.0 || g_peak_balance <= 0.0) return false;
    double daily_loss = (g_day_start_equity - equity) / g_day_start_equity * 100.0;
-   double drawdown = (g_peak_equity - equity) / g_peak_equity * 100.0;
+   double drawdown = (g_peak_balance - balance) / g_peak_balance * 100.0;
    return daily_loss < InpMaxDailyLossPct && drawdown < InpMaxDrawdownPct;
+}
+
+bool SessionAllowed()
+{
+   if(!InpUseSessionFilter) return true;
+   MqlDateTime server_time;
+   TimeToStruct(TimeCurrent(), server_time);
+   int hour = server_time.hour;
+   if(InpSessionStartHour == InpSessionEndHour) return true;
+   if(InpSessionStartHour < InpSessionEndHour)
+      return hour >= InpSessionStartHour && hour < InpSessionEndHour;
+   return hour >= InpSessionStartHour || hour < InpSessionEndHour;
+}
+
+bool TrendAllowed(int direction)
+{
+   if(InpTrendEmaPeriod <= 0) return true;
+   if(g_ma_handle == INVALID_HANDLE)
+   {
+      g_ma_handle = iMA(_Symbol, InpTimeframe, InpTrendEmaPeriod, 0, MODE_EMA, PRICE_CLOSE);
+      if(g_ma_handle == INVALID_HANDLE) return false;
+   }
+   double ema[];
+   ArraySetAsSeries(ema, true);
+   if(CopyBuffer(g_ma_handle, 0, 1, 1, ema) != 1 || ema[0] <= 0.0) return false;
+   double close = iClose(_Symbol, InpTimeframe, 1);
+   if(close <= 0.0) return false;
+   return direction > 0 ? close > ema[0] : close < ema[0];
+}
+
+double SystemATR()
+{
+   return ReadATR(0);
 }
 
 bool SpreadAllowed()
@@ -328,6 +424,45 @@ bool ClosePartialPosition(ulong ticket, double requested)
    return sent && (market_retcode == TRADE_RETCODE_DONE || market_retcode == TRADE_RETCODE_DONE_PARTIAL || market_retcode == TRADE_RETCODE_PLACED);
 }
 
+void WriteTradeLog(string action, string comment, double volume, double entry, double exit_price, double sl, double tp, double pnl, bool pnl_valid)
+{
+   int handle = FileOpen("Sorokafin_EA_Trades.csv", FILE_READ | FILE_WRITE | FILE_CSV | FILE_ANSI, ";");
+   if(handle == INVALID_HANDLE) return;
+   FileSeek(handle, 0, SEEK_END);
+   if(FileTell(handle) == 0)
+      FileWrite(handle, "time_server", "action", "comment", "volume", "entry_price", "exit_price", "sl", "tp", "pnl_usdt");
+   FileWrite(handle,
+             TimeToString(TimeCurrent(), TIME_DATE | TIME_MINUTE),
+             action,
+             comment,
+             StringFormat("%.8f", volume),
+             StringFormat("%.8f", entry),
+             StringFormat("%.8f", exit_price),
+             StringFormat("%.8f", sl),
+             StringFormat("%.8f", tp),
+             pnl_valid ? StringFormat("%.2f", pnl) : "");
+   FileClose(handle);
+}
+
+bool ClosePositionTicket(ulong ticket, string reason)
+{
+   if(!PositionSelect(ticket)) return false;
+   double volume = PositionGetDouble(POSITION_VOLUME);
+   double entry = PositionGetDouble(POSITION_PRICE_OPEN);
+   double sl = PositionGetDouble(POSITION_SL);
+   double tp = PositionGetDouble(POSITION_TP);
+   string comment = PositionGetString(POSITION_COMMENT);
+   int direction = PositionGetInteger(POSITION_TYPE) == POSITION_TYPE_BUY ? 1 : -1;
+   double exit_price = direction > 0 ? SymbolInfoDouble(_Symbol, SYMBOL_BID) : SymbolInfoDouble(_Symbol, SYMBOL_ASK);
+   double pnl = 0.0;
+   ENUM_ORDER_TYPE close_type = ORDER_TYPE_SELL;
+   if(direction < 0) close_type = ORDER_TYPE_BUY;
+   bool pnl_valid = OrderCalcProfit(close_type, _Symbol, volume, entry, exit_price, pnl);
+   bool closed = trade.PositionClose(ticket);
+   if(closed) WriteTradeLog(reason, comment, volume, entry, exit_price, sl, tp, pnl, pnl_valid);
+   return closed;
+}
+
 double MinimumStopDistance(string sym)
 {
    double point = SymbolInfoDouble(sym, SYMBOL_POINT);
@@ -369,6 +504,7 @@ bool AcceptedRetcode(uint retcode)
 
 bool SendPending(int direction, double volume, double price, double sl, double tp, string comment, ulong &order_ticket)
 {
+   if(!SessionAllowed() || !TrendAllowed(direction)) return false;
    int filling = ChooseFillingMode(_Symbol);
    if(filling < 0) return false;
    MqlTradeRequest request;
@@ -393,18 +529,26 @@ bool SendPending(int direction, double volume, double price, double sl, double t
    if(!OrderSend(request, result)) return false;
    if(!AcceptedRetcode(result.retcode)) return false;
    order_ticket = result.order;
+   WriteTradeLog("PENDING", comment, volume, price, 0.0, sl, tp, 0.0, false);
    return true;
 }
 
 bool SendMarket(int direction, double volume, double sl, double tp, string comment)
 {
+   if(!TrendAllowed(direction)) return false;
    int filling = ChooseFillingMode(_Symbol);
    if(filling < 0) return false;
    trade.SetTypeFilling((ENUM_ORDER_TYPE_FILLING)filling);
    trade.SetExpertMagicNumber(InpMagicNumber);
    trade.SetDeviationInPoints(InpDeviationPoints);
    bool sent = direction > 0 ? trade.Buy(volume, _Symbol, 0.0, sl, tp, comment) : trade.Sell(volume, _Symbol, 0.0, sl, tp, comment);
-   return sent && AcceptedRetcode(trade.ResultRetcode());
+   bool accepted = sent && AcceptedRetcode(trade.ResultRetcode());
+   if(accepted)
+   {
+      double entry = direction > 0 ? SymbolInfoDouble(_Symbol, SYMBOL_ASK) : SymbolInfoDouble(_Symbol, SYMBOL_BID);
+      WriteTradeLog("OPEN", comment, volume, entry, entry, sl, tp, 0.0, false);
+   }
+   return accepted;
 }
 
 ulong FindPositionByComment(string comment)
@@ -435,6 +579,19 @@ int FindCrossIndex(ulong ticket)
    return -1;
 }
 
+void TrimSorokafinObjects()
+{
+   int total = ObjectsTotal(0, 0, -1);
+   int kept = 0;
+   for(int i = total - 1; i >= 0; i--)
+   {
+      string name = ObjectName(0, i, 0, -1);
+      if(StringFind(name, "SOROKAFIN_") != 0) continue;
+      kept++;
+      if(kept > InpMaxVisualObjects) ObjectDelete(0, name, 0);
+   }
+}
+
 void DrawCrossVisual(MqlRates &rates[], double entry, double sl, double tp)
 {
    ObjectsDeleteAll(0, "SOROKAFIN_CROSS_");
@@ -448,6 +605,7 @@ void DrawCrossVisual(MqlRates &rates[], double entry, double sl, double tp)
    ObjectCreate(0, prefix + "_BODY", OBJ_RECTANGLE, 0, rates[4].time, BodyLow(rates, 4), rates[1].time, BodyHigh(rates, 1));
    ObjectSetInteger(0, prefix + "_BODY", OBJPROP_COLOR, clrGray);
    ObjectSetInteger(0, prefix + "_BODY", OBJPROP_BACK, true);
+   TrimSorokafinObjects();
    ChartRedraw(0);
 }
 
@@ -467,6 +625,7 @@ void DrawCubeVisual(bool long_setup, MqlRates &rates[], double cube_height, doub
    ObjectSetString(0, prefix + "_HEIGHT", OBJPROP_TEXT, StringFormat("Cube1 %.5f | target %.5f", cube_height, target));
    ObjectSetInteger(0, prefix + "_HEIGHT", OBJPROP_FONTSIZE, 10);
    ObjectSetInteger(0, prefix + "_HEIGHT", OBJPROP_COLOR, clrOrange);
+   TrimSorokafinObjects();
    ChartRedraw(0);
 }
 
@@ -478,7 +637,7 @@ bool WasCrossStopped(CrossPos &state)
    double point = SymbolInfoDouble(_Symbol, SYMBOL_POINT);
    for(int i = 0; i < total; i++)
    {
-      ulong deal = HistoryDealGetTicket(state.ticket, i);
+      ulong deal = HistoryDealGetTicket(i);
       if(deal == 0) continue;
       long entry = HistoryDealGetInteger(deal, DEAL_ENTRY);
       if(entry != DEAL_ENTRY_OUT && entry != DEAL_ENTRY_OUT_BY) continue;
@@ -552,6 +711,7 @@ void SyncCrossPositions()
          int pending_size = ArraySize(g_cross_positions);
          ArrayResize(g_cross_positions, pending_size + 1);
          g_cross_positions[pending_size] = pending_state;
+         WriteTradeLog("OPEN", pending_state.comment, pending_state.volume, pending_state.entry, pending_state.entry, pending_state.sl, pending_state.tp, 0.0, false);
          if(ValidLevels(pending_state.direction, pending_state.entry, pending_state.sl, pending_state.tp)) trade.PositionModify(pending_ticket, pending_state.sl, 0.0);
       }
       if(pending_ticket > 0) g_cross_pending_info.active = false;
@@ -616,15 +776,16 @@ void ManageCrossPositions()
          if(stopped)
          {
             RequestCrossReversal(g_cross_positions[i]);
-            trade.PositionClose(ticket);
+            ClosePositionTicket(ticket, "CLOSE");
             g_cross_positions[i].active = false;
             continue;
          }
          if(targeted)
          {
             double volume = PositionGetDouble(POSITION_VOLUME);
-            if(ClosePartialPosition(ticket, volume * 0.8))
+            if(ClosePartialPosition(ticket, volume * InpPartialCloseRatio))
             {
+               WriteTradeLog("PARTIAL", g_cross_positions[i].comment, volume * InpPartialCloseRatio, g_cross_positions[i].entry, close_price, g_cross_positions[i].sl, g_cross_positions[i].tp, 0.0, false);
                ulong remaining_ticket = FindPositionByComment(g_cross_positions[i].comment);
                if(remaining_ticket == 0) remaining_ticket = ticket;
                g_cross_positions[i].ticket = remaining_ticket;
@@ -636,7 +797,7 @@ void ManageCrossPositions()
             }
             else
             {
-               trade.PositionClose(ticket);
+               ClosePositionTicket(ticket, "CLOSE");
                g_cross_positions[i].active = false;
             }
          }
@@ -646,7 +807,7 @@ void ManageCrossPositions()
          bool stopped = direction > 0 ? close_price <= g_cross_positions[i].sl : close_price >= g_cross_positions[i].sl;
          if(stopped)
          {
-            trade.PositionClose(ticket);
+            ClosePositionTicket(ticket, "CLOSE");
             g_cross_positions[i].active = false;
          }
       }
@@ -688,6 +849,7 @@ void SyncCubePosition()
       ArrayResize(g_cube_positions, index + 1);
    }
    g_cube_positions[index] = state;
+   WriteTradeLog("OPEN", state.comment, state.volume, state.entry, state.entry, state.stop, state.target, 0.0, false);
    if(ValidLevels(state.direction, state.entry, state.stop, state.target)) trade.PositionModify(ticket, state.stop, 0.0);
    g_cube_pending_info.active = false;
 }
@@ -713,15 +875,16 @@ void ManageCubePositions()
          bool targeted = direction > 0 ? close_price >= g_cube_positions[i].target : close_price <= g_cube_positions[i].target;
          if(stopped)
          {
-            trade.PositionClose(ticket);
+            ClosePositionTicket(ticket, "CLOSE");
             g_cube_positions[i].active = false;
             continue;
          }
          if(targeted)
          {
             double volume = PositionGetDouble(POSITION_VOLUME);
-            if(ClosePartialPosition(ticket, volume * 0.8))
+            if(ClosePartialPosition(ticket, volume * InpPartialCloseRatio))
             {
+               WriteTradeLog("PARTIAL", g_cube_positions[i].comment, volume * InpPartialCloseRatio, g_cube_positions[i].entry, close_price, g_cube_positions[i].stop, g_cube_positions[i].target, 0.0, false);
                g_cube_positions[i].partial_done = true;
                g_cube_positions[i].stop = g_cube_positions[i].entry;
                g_cube_positions[i].trail = g_cube_positions[i].entry;
@@ -734,7 +897,7 @@ void ManageCubePositions()
             }
             else
             {
-               trade.PositionClose(ticket);
+               ClosePositionTicket(ticket, "CLOSE");
                g_cube_positions[i].active = false;
             }
          }
@@ -744,7 +907,7 @@ void ManageCubePositions()
          bool trailing_stop = direction > 0 ? close_price <= g_cube_positions[i].trail : close_price >= g_cube_positions[i].trail;
          if(trailing_stop)
          {
-            trade.PositionClose(ticket);
+            ClosePositionTicket(ticket, "CLOSE");
             g_cube_positions[i].active = false;
          }
       }
@@ -979,6 +1142,7 @@ void DrawLiquidityVisual(bool short_setup, MqlRates &rates[], double entry, doub
    ObjectCreate(0, prefix + "_BODY", OBJ_RECTANGLE, 0, setup_time, body_low, rates[1].time, body_high);
    ObjectSetInteger(0, prefix + "_BODY", OBJPROP_COLOR, clrGray);
    ObjectSetInteger(0, prefix + "_BODY", OBJPROP_BACK, true);
+   TrimSorokafinObjects();
    ChartRedraw(0);
 }
 
@@ -1011,6 +1175,7 @@ void SyncLiquidityPosition()
       ArrayResize(g_liquidity_positions, index + 1);
    }
    g_liquidity_positions[index] = state;
+   WriteTradeLog("OPEN", state.comment, state.volume, state.entry, state.entry, state.stop, state.target, 0.0, false);
    if(ValidLevels(state.direction, state.entry, state.stop, state.target)) trade.PositionModify(ticket, state.stop, 0.0);
    g_liquidity_pending_info.active = false;
 }
@@ -1036,15 +1201,16 @@ void ManageLiquidityPositions()
          bool targeted = direction > 0 ? close_price >= g_liquidity_positions[i].target : close_price <= g_liquidity_positions[i].target;
          if(stopped)
          {
-            trade.PositionClose(ticket);
+            ClosePositionTicket(ticket, "CLOSE");
             g_liquidity_positions[i].active = false;
             continue;
          }
          if(targeted)
          {
             double volume = PositionGetDouble(POSITION_VOLUME);
-            if(ClosePartialPosition(ticket, volume * 0.8))
+            if(ClosePartialPosition(ticket, volume * InpPartialCloseRatio))
             {
+               WriteTradeLog("PARTIAL", g_liquidity_positions[i].comment, volume * InpPartialCloseRatio, g_liquidity_positions[i].entry, close_price, g_liquidity_positions[i].stop, g_liquidity_positions[i].target, 0.0, false);
                ulong remaining_ticket = FindPositionByComment(g_liquidity_positions[i].comment);
                if(remaining_ticket == 0) remaining_ticket = ticket;
                g_liquidity_positions[i].ticket = remaining_ticket;
@@ -1057,7 +1223,7 @@ void ManageLiquidityPositions()
             }
             else
             {
-               trade.PositionClose(ticket);
+               ClosePositionTicket(ticket, "CLOSE");
                g_liquidity_positions[i].active = false;
             }
          }
@@ -1067,7 +1233,7 @@ void ManageLiquidityPositions()
          bool stopped = direction > 0 ? close_price <= g_liquidity_positions[i].stop : close_price >= g_liquidity_positions[i].stop;
          if(stopped)
          {
-            trade.PositionClose(ticket);
+            ClosePositionTicket(ticket, "CLOSE");
             g_liquidity_positions[i].active = false;
          }
       }
@@ -1080,21 +1246,31 @@ void ManageLiquidityPositions()
    }
 }
 
-void UpdateLiquidityTrail(MqlRates &rates[])
+void TrailOne()
 {
    if(InpLiquidityTrailATR <= 0.0) return;
-   double atr = GetATR(rates, 1, InpAtrPeriod);
+   if(InpTrailThrottleSec > 0.0 && g_last_trail_tick > 0 && (double)(TimeCurrent() - g_last_trail_tick) < InpTrailThrottleSec) return;
+   g_last_trail_tick = TimeCurrent();
+   double atr = SystemATR();
    if(atr <= 0.0) return;
+   double bid = SymbolInfoDouble(_Symbol, SYMBOL_BID);
+   double ask = SymbolInfoDouble(_Symbol, SYMBOL_ASK);
    for(int i = 0; i < ArraySize(g_liquidity_positions); i++)
    {
       if(!g_liquidity_positions[i].active || !g_liquidity_positions[i].partial_done) continue;
-      double candidate = g_liquidity_positions[i].direction > 0 ? rates[1].close - atr * InpLiquidityTrailATR : rates[1].close + atr * InpLiquidityTrailATR;
-      if(g_liquidity_positions[i].direction > 0) candidate = MathMax(g_liquidity_positions[i].entry, candidate);
+      int direction = g_liquidity_positions[i].direction;
+      double price = direction > 0 ? bid : ask;
+      if(price <= 0.0) continue;
+      double candidate = direction > 0 ? price - atr * InpLiquidityTrailATR : price + atr * InpLiquidityTrailATR;
+      if(direction > 0) candidate = MathMax(g_liquidity_positions[i].entry, candidate);
       else candidate = MathMin(g_liquidity_positions[i].entry, candidate);
-      if(g_liquidity_positions[i].direction > 0 ? candidate <= g_liquidity_positions[i].trail : candidate >= g_liquidity_positions[i].trail) continue;
-      g_liquidity_positions[i].trail = candidate;
-      g_liquidity_positions[i].stop = candidate;
-      if(PositionSelect(g_liquidity_positions[i].ticket)) trade.PositionModify(g_liquidity_positions[i].ticket, candidate, 0.0);
+      if(direction > 0 ? candidate <= g_liquidity_positions[i].stop : candidate >= g_liquidity_positions[i].stop) continue;
+      if(!PositionSelect(g_liquidity_positions[i].ticket)) continue;
+      if(trade.PositionModify(g_liquidity_positions[i].ticket, candidate, 0.0) && AcceptedRetcode(trade.ResultRetcode()))
+      {
+         g_liquidity_positions[i].trail = candidate;
+         g_liquidity_positions[i].stop = candidate;
+      }
    }
 }
 
@@ -1112,7 +1288,8 @@ void HandleLiquidityConfirmation(bool short_setup, MqlRates &rates[])
    double entry_limit = short_setup ? (InpLiquidityUseWick ? impulse_low : body_low) : (InpLiquidityUseWick ? impulse_high : body_high);
    double buffer = InpLiquidityStopBufferATR * atr;
    double stop = short_setup ? impulse_high + buffer : impulse_low - buffer;
-   double target = entry_limit + direction * wave_height;
+   double target_offset = wave_height * InpLiquidityRewardMultiple;
+   double target = entry_limit + direction * target_offset;
    double current = direction > 0 ? SymbolInfoDouble(_Symbol, SYMBOL_ASK) : SymbolInfoDouble(_Symbol, SYMBOL_BID);
    if(direction > 0 ? entry_limit >= current : entry_limit <= current) return;
    double volume = CalculateVolume(direction, entry_limit, stop);
@@ -1121,7 +1298,7 @@ void HandleLiquidityConfirmation(bool short_setup, MqlRates &rates[])
    g_liquidity_pending_info.active = true;
    g_liquidity_pending_info.direction = direction;
    g_liquidity_pending_info.stop = stop;
-   g_liquidity_pending_info.target_offset = wave_height;
+   g_liquidity_pending_info.target_offset = target_offset;
    g_liquidity_pending_info.created = TimeCurrent();
    g_liquidity_pending_info.comment = comment;
    ulong order_ticket = 0;
@@ -1198,7 +1375,19 @@ bool IsNewBar()
 
 int OnInit()
 {
-   if(InpRiskPercent < 0.5 || InpRiskPercent > 1.0 || InpMaxSpreadPoints <= 0.0 || InpMaxDailyLossPct <= 0.0 || InpMaxDrawdownPct <= 0.0 || InpMaxPositions < 1 || InpAtrPeriod < 1 || InpCrossTPR < 3.5 || InpCrossTPR > 4.0 || InpReversalTargetR < 2.0 || InpReversalTargetR > 3.0 || InpReversalStopR <= 0.0 || InpCrossMinBodyATR < 0.0 || InpCrossStopBufferATR < 0.0 || InpCubeMinBodyATR < 0.0 || InpCubeStopBufferATR < 0.0 || InpCubeTrailATR < 0.0 || InpCubeRewardMultiple <= 0.0 || InpCubeMaxWaitBars < 1 || InpLiquidityImpulseATR <= 0.0 || InpLiquidityFractalBars < 1 || InpLiquidityFractalBars > 50 || InpLiquidityStopBufferATR < 0.0 || InpLiquidityMaxWaitBars < 1 || InpLiquidityTrailATR < 0.0 || InpOrderExpiryMinutes < 1 || (InpTimeframe != PERIOD_H1 && InpTimeframe != PERIOD_H4))
+   if(InpRiskPercent < 0.5 || InpRiskPercent > 1.0 ||
+      InpMaxSpreadPoints <= 0.0 || InpMaxDailyLossPct <= 0.0 || InpMaxDrawdownPct <= 0.0 ||
+      InpMaxPositions < 1 || InpAtrPeriod < 1 || InpCrossTPR < 3.5 || InpCrossTPR > 4.0 ||
+      InpReversalTargetR < 2.0 || InpReversalTargetR > 3.0 || InpReversalStopR <= 0.0 ||
+      InpCrossMinBodyATR < 0.0 || InpCrossStopBufferATR < 0.0 || InpCubeMinBodyATR < 0.0 ||
+      InpCubeStopBufferATR < 0.0 || InpCubeTrailATR < 0.0 || InpCubeRewardMultiple <= 0.0 ||
+      InpCubeMaxWaitBars < 1 || InpLiquidityImpulseATR <= 0.0 || InpLiquidityRewardMultiple <= 0.0 ||
+      InpLiquidityFractalBars < 1 || InpLiquidityFractalBars > 50 || InpLiquidityStopBufferATR < 0.0 ||
+      InpLiquidityMaxWaitBars < 1 || InpLiquidityTrailATR < 0.0 || InpPartialCloseRatio <= 0.0 ||
+      InpPartialCloseRatio >= 1.0 || InpSessionStartHour < 0 || InpSessionStartHour > 23 ||
+      InpSessionEndHour < 0 || InpSessionEndHour > 23 || InpTrendEmaPeriod < 0 ||
+      InpMaxVisualObjects < 1 || InpTrailThrottleSec < 0.0 || InpOrderExpiryMinutes < 1 ||
+      (InpTimeframe != PERIOD_H1 && InpTimeframe != PERIOD_H4))
    {
       Print("Sorokafin: invalid input parameters");
       return INIT_PARAMETERS_INCORRECT;
@@ -1210,14 +1399,28 @@ int OnInit()
    }
    trade.SetExpertMagicNumber(InpMagicNumber);
    trade.SetDeviationInPoints(InpDeviationPoints);
-   ResetRiskState();
    g_last_signal_bar = 0;
-   Print("Sorokafin Models EA initialized");
+   g_last_trail_tick = 0;
+   g_reversal_used = false;
+   ResetRiskState();
+   LoadRiskState();
+   Print("Sorokafin Models EA v2.20 initialized");
    return INIT_SUCCEEDED;
 }
 
 void OnDeinit(const int reason)
 {
+   SaveRiskState();
+   if(g_atr_handle != INVALID_HANDLE)
+   {
+      IndicatorRelease(g_atr_handle);
+      g_atr_handle = INVALID_HANDLE;
+   }
+   if(g_ma_handle != INVALID_HANDLE)
+   {
+      IndicatorRelease(g_ma_handle);
+      g_ma_handle = INVALID_HANDLE;
+   }
    ObjectsDeleteAll(0, "SOROKAFIN_");
    ChartRedraw(0);
    Print("Sorokafin Models EA stopped");
@@ -1236,7 +1439,9 @@ void OnTick()
    ManageCrossPositions();
    ManageCubePositions();
    ManageLiquidityPositions();
+   TrailOne();
    if(!IsNewBar()) return;
+   SaveRiskState();
    MqlRates rates[];
    ArraySetAsSeries(rates, true);
    int copied = CopyRates(_Symbol, InpTimeframe, 0, 200, rates);
@@ -1245,5 +1450,4 @@ void OnTick()
    ProcessCubeSetups(rates);
    ProcessLiquiditySetups(rates);
    UpdateCubeTrail(rates);
-   UpdateLiquidityTrail(rates);
 }

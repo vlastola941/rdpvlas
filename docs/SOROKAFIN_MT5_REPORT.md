@@ -13,6 +13,10 @@ Research only. No profitability or future performance is guaranteed. Public prox
 - Signals use closed bars only. Market entries fill at the next open. Limit entries are valid only when placed on the correct side of the signal close. Existing positions are managed starting on the bar after entry; if SL and TP are both touched in one OHLC bar, SL is assumed first.
 - Walk-forward selection uses an inner 70/30 split of each outer training window. Outer validation never selects parameters. Fixed holdout rows are supplementary, not a substitute for walk-forward results.
 
+## MT5 EA v2.20 overrides
+
+The Python research rules above retain their original 80/20 exits and full-wave Liquidity target for comparability with the published studies. The MT5 EA v2.20 exposes `InpPartialCloseRatio` (60% default) for EA-managed partial exits and `InpLiquidityRewardMultiple` (1.5 default) for the Liquidity first target. It also uses a fixed `ACCOUNT_BALANCE` peak for total drawdown, daily equity for daily loss, optional server-session and EMA filters, system `iATR` tick trailing, CSV event logging and account-scoped `GlobalVariableSet` risk-state persistence. These EA changes require a fresh MT5 tick test; the historical Python results are not represented as v2.20 backtest results.
+
 ## Results
 
 Metrics are net of spread, commission and slippage. `Trades` counts lot exits; `Round trips` groups partial exits by position. Max DD for walk-forward is the maximum fold DD. Expectancy is shown in USDT per lot exit and as a percentage of entry value.
