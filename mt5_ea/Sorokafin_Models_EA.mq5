@@ -542,13 +542,7 @@ bool SendMarket(int direction, double volume, double sl, double tp, string comme
    trade.SetExpertMagicNumber(InpMagicNumber);
    trade.SetDeviationInPoints(InpDeviationPoints);
    bool sent = direction > 0 ? trade.Buy(volume, _Symbol, 0.0, sl, tp, comment) : trade.Sell(volume, _Symbol, 0.0, sl, tp, comment);
-   bool accepted = sent && AcceptedRetcode(trade.ResultRetcode());
-   if(accepted)
-   {
-      double entry = direction > 0 ? SymbolInfoDouble(_Symbol, SYMBOL_ASK) : SymbolInfoDouble(_Symbol, SYMBOL_BID);
-      WriteTradeLog("OPEN", comment, volume, entry, entry, sl, tp, 0.0, false);
-   }
-   return accepted;
+   return sent && AcceptedRetcode(trade.ResultRetcode());
 }
 
 ulong FindPositionByComment(string comment)
