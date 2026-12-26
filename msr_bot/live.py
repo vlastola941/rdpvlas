@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # MSNR Bot v1.9.6 | kichgds methodology | Оптимизированная версия
 # Зоны: кластеры + SNR (RBS/SBR) + OCL | Контекст: тренд/наклон, discount, flow
-# Вход: limit (0.5/FVG) или market (QM/V/инверсия) | partial 1.5R, BE 2.0R | 9 пар
+# Вход: limit (0.5/FVG) или market (QM/V/инверсия) | partial 1.5R → BE + ATR trail | 9 пар
 import os, sys, time, json, logging, signal, csv, shutil
 from datetime import datetime, timezone
 import requests
@@ -10,8 +10,9 @@ import ccxt
 import pandas as pd
 import numpy as np
 
-from .config import DEFAULT_RISK_BY_PAIR, load_safety_settings
+from .config import DEFAULT_RISK_BY_PAIR, OOS_QUALIFIED_SYMBOLS, load_safety_settings
 from .risk import calculate_position_size
+from .strategy import adx_entry_mode
 
 HOME = os.path.expanduser("~")
 LOG_FILE = os.path.join(HOME, "bot_msnr.log")
@@ -42,47 +43,47 @@ class MSNRBot:
             for key in sorted_keys[:len(self.cache) - 500]:
                 self.cache.pop(key, None)
 
-    def __init__(self):
+    def __init__(self, exchange=None, binance_exchange=None, initialize=True):
         settings = load_safety_settings()
         sandbox_on = settings.use_sandbox
         self.use_sandbox = sandbox_on
         self.allow_live_trading = settings.allow_live_trading
         self.leverage = settings.leverage
-        self.ex = ccxt.bingx({
+        self.ex = exchange or ccxt.bingx({
             'apiKey': os.getenv("BINGX_API_KEY"),
             'secret': os.getenv("BINGX_SECRET_KEY"),
             'enableRateLimit': True,
             'options': {'defaultType': 'swap', 'adjustForTimeDifference': True},
             'timeout': 30000
         })
-        # Клиент Binance только для чтения данных (ADX)
-        self.ex_binance = ccxt.binance({
+        self.ex_binance = binance_exchange or ccxt.binance({
             'enableRateLimit': True,
             'options': {'defaultType': 'future', 'adjustForTimeDifference': True},
             'timeout': 10000
         })
-        self.ex.set_sandbox_mode(sandbox_on)
-        env_hedge = os.getenv("HEDGE_MODE")
-        if env_hedge is not None:
-            self.hedge_mode = env_hedge.lower() == "true"
+        if initialize:
+            self.ex.set_sandbox_mode(sandbox_on)
+            env_hedge = os.getenv("HEDGE_MODE")
+            if env_hedge is not None:
+                self.hedge_mode = env_hedge.lower() == "true"
+            else:
+                self._detect_mode()
+                logger.info(f"HEDGE_MODE не задан в .env — определён автоматически: {self.hedge_mode}")
+            self.sync_server_time()
         else:
-            self._detect_mode()
-            logger.info(f"HEDGE_MODE не задан в .env — определён автоматически: {self.hedge_mode}")
-        self.sync_server_time()
+            self.hedge_mode = False
 
         self.tg_token = os.getenv("TG_TOKEN", "")
         self.tg_chat = os.getenv("TG_CHAT_ID", "")
 
-        self.symbols = ["BTC/USDT","ETH/USDT","SOL/USDT","BNB/USDT",
-                        "ADA/USDT","DOGE/USDT","LINK/USDT",
-                        "HYPE/USDT", "AVAX/USDT"]
+        self.symbols = list(OOS_QUALIFIED_SYMBOLS)
         self.clusters = {"BTC/USDT":"majors","ETH/USDT":"majors",
                          "SOL/USDT":"alts","BNB/USDT":"alts",
                          "LINK/USDT":"alts","ADA/USDT":"alts","DOGE/USDT":"memes",
                          "HYPE/USDT":"alts", "AVAX/USDT":"alts"}
 
         self.htf = "4h"
-        self.ltf = "5m"
+        self.ltf = "15m"
 
         self.pivot_k = 5
         self.cluster_tol = 0.0015
@@ -131,7 +132,7 @@ class MSNRBot:
 
         self.entry_mode = 'limit'
         self.limit_ttl_min = 240
-        self.sl_zone_buffer_atr = 0.50
+        self.sl_zone_buffer_atr = 0.75
         self.min_room_r = 2.0
         self.fallback_rr = 3.0
         self.use_structural_target = True
@@ -141,9 +142,11 @@ class MSNRBot:
         self.partial_pct = 0.5
         self.be_trigger_r = 2.0
         self.be_offset_pct = 0.0007
+        self.atr_trail_period = 14
+        self.atr_trail_mult = 1.0
 
         self.risk_pct = 0.25
-        self.risk_by_pair = dict(DEFAULT_RISK_BY_PAIR)
+        self.risk_by_pair = {symbol: DEFAULT_RISK_BY_PAIR[symbol] for symbol in self.symbols}
         self.max_notional_usdt = 100000
         self.max_positions = 2
         self.max_daily_loss_pct = 3.0
@@ -173,7 +176,7 @@ class MSNRBot:
         self._owned_orders = {}
         self.recent_order_ttl = 24 * 60 * 60
 
-        self.reject_stats = {"NO_ZONE":0, "NO_STRUCT":0, "NO_CHOP":0, "NO_DISCOUNT":0, "NO_FUNDING":0,
+        self.reject_stats = {"NO_ZONE":0, "NO_STRUCT":0, "NO_CHOP":0, "NO_TREND":0, "NO_DISCOUNT":0, "NO_FUNDING":0,
                              "NO_FLOW":0, "NO_PROX":0, "NO_TOUCH":0, "ZONE_USED":0,
                              "NO_CONFIRM":0, "LOW_VOLUME":0, "NO_STOP":0, "NO_ROOM":0,
                              "NO_LATE":0, "CLUSTER":0, "SL_DETECTED":0, "BE_MOVE":0,
@@ -183,6 +186,8 @@ class MSNRBot:
 
         self.last_heartbeat = datetime.now()
 
+        if not initialize:
+            return
         self._load_state()
         self._set_leverage_once()
         self._cleanup_orphans()
@@ -653,15 +658,22 @@ class MSNRBot:
             is_pin = (h-max(o,c))>=self.pin_wick_ratio*total and c<=o and body<=self.pin_max_body_pct*total
             return is_body or is_pin
 
+    def _closed_frame(self, df):
+        return df if getattr(self, '_closed_bars_only', False) else df.iloc[:-1]
+
     def _htf_context(self, sym):
         now = time.time()
-        hit = self.htf_cache.get(sym)
-        if hit and now - hit['ts'] < 900:
-            return hit['ctx']
         df = self.get_data(sym, self.htf, limit=220)
+        ocl_df = self.get_data(sym, self.ocl_tf, limit=120) if self.use_ocl_zones else None
+        htf_token = df.index[-1] if len(df) else None
+        ocl_token = ocl_df.index[-1] if ocl_df is not None and len(ocl_df) else None
+        token = (htf_token, ocl_token)
+        hit = self.htf_cache.get(sym)
+        if hit and hit.get('token') == token:
+            return hit['ctx']
         ctx = None
         if len(df) >= 120:
-            dfc = df.iloc[:-1]
+            dfc = self._closed_frame(df)
             pc = dfc['close'].shift(1)
             tr = pd.concat([dfc['high']-dfc['low'], (dfc['high']-pc).abs(), (dfc['low']-pc).abs()], axis=1).max(axis=1)
             atr_h4 = float(tr.rolling(14).mean().iloc[-1])
@@ -718,7 +730,7 @@ class MSNRBot:
             if trend and zones and np.isfinite(atr_h4) and atr_h4 > 0:
                 adx_val, adx_src = self._get_adx_h4(sym)
                 ctx = {'trend': trend, 'slope_ok': slope_ok, 'zones': zones, 'atr_h4': atr_h4, 'range_mid': range_mid, 'n': n, 'adx': adx_val, 'adx_src': adx_src}
-            self.htf_cache[sym] = {'ts': now, 'ctx': ctx}
+            self.htf_cache[sym] = {'ts': now, 'ctx': ctx, 'token': token}
         return ctx
 
     def _snr_zones(self, dfc, atr_h4):
@@ -750,7 +762,7 @@ class MSNRBot:
     def _ocl_zones(self, sym):
         df = self.get_data(sym, self.ocl_tf, limit=120)
         if len(df) < 30: return []
-        dfc = df.iloc[:-1]
+        dfc = self._closed_frame(df)
         o = dfc['open'].values
         pc = dfc['close'].shift(1)
         tr = pd.concat([dfc['high']-dfc['low'], (dfc['high']-pc).abs(), (dfc['low']-pc).abs()], axis=1).max(axis=1)
@@ -765,15 +777,23 @@ class MSNRBot:
             move_dn = o[i] - float(dfc['low'].iloc[i])
             zw = 0.0015 * o[i]
             if move_up >= self.ocl_impulse_atr * atr1:
-                zones.append({'price': float(o[i]), 'type': 'support', 'top': float(o[i]) + zw, 'bottom': float(o[i]) - zw, 'touches': 1, 'last_idx': i, 'ocl': True})
+                bottom = float(o[i]) - zw
+                future_close = dfc['close'].iloc[i + 1:]
+                if len(future_close) and float(future_close.min()) < bottom:
+                    continue
+                zones.append({'price': float(o[i]), 'type': 'support', 'top': float(o[i]) + zw, 'bottom': bottom, 'touches': 1, 'last_idx': i, 'ocl': True})
             elif move_dn >= self.ocl_impulse_atr * atr1:
-                zones.append({'price': float(o[i]), 'type': 'resistance', 'top': float(o[i]) + zw, 'bottom': float(o[i]) - zw, 'touches': 1, 'last_idx': i, 'ocl': True})
+                top = float(o[i]) + zw
+                future_close = dfc['close'].iloc[i + 1:]
+                if len(future_close) and float(future_close.max()) > top:
+                    continue
+                zones.append({'price': float(o[i]), 'type': 'resistance', 'top': top, 'bottom': float(o[i]) - zw, 'touches': 1, 'last_idx': i, 'ocl': True})
         return zones
 
     def _fvg_in_zone(self, sym, z_bot, z_top):
         df = self.get_data(sym, self.htf, limit=120)
         if len(df) < 10: return None
-        dfc = df.iloc[:-1]
+        dfc = self._closed_frame(df)
         h = dfc['high'].values; l = dfc['low'].values
         best = None
         for i in range(2, len(dfc)):
@@ -1041,20 +1061,21 @@ class MSNRBot:
             logger.warning(f"_get_actual_position_size {sym}: {repr(e)}")
         return 0.0
 
-    def _resize_sl(self, sym, t, new_size):
-        # Safe-SL: сначала ставим новый, потом отменяем старый
+    def _resize_sl(self, sym, t, new_size, stop_price=None):
         try:
             cs = 'sell' if t['side'] == 'BUY' else 'buy'
-            params = {'stopPrice': float(self.ex.price_to_precision(self._norm(sym), float(t['sl']))), 'reduceOnly': True, 'workingType': 'MARK_PRICE'}
+            target_sl = float(t['sl'] if stop_price is None else stop_price)
+            rounded_sl = float(self.ex.price_to_precision(self._norm(sym), target_sl))
+            params = {'stopPrice': rounded_sl, 'reduceOnly': True, 'workingType': 'MARK_PRICE'}
             if self.hedge_mode: params['positionSide'] = "LONG" if t['side'] == "BUY" else "SHORT"
             size = float(self.ex.amount_to_precision(self._norm(sym), new_size))
             res = self.ex.create_order(self._norm(sym), 'STOP_MARKET', cs, size, None, params)
             self._register_order(res.get('id'), sym)
-            # Отменяем старый
             if t.get('sl_order_id'):
                 try: self.ex.cancel_order(t['sl_order_id'], self._norm(sym))
                 except Exception as e: logger.debug(f"SL cancel {sym}: {repr(e)}")
             t['sl_order_id'] = res.get('id')
+            t['sl'] = rounded_sl
             return True
         except Exception as e:
             logger.error(f"Resize SL {sym}: {e}")
@@ -1063,7 +1084,7 @@ class MSNRBot:
     def _move_sl_to_breakeven(self, sym, t, actual_size):
         entry = float(t['entry'])
         new_sl = float(self.ex.price_to_precision(self._norm(sym), entry * (1 + self.be_offset_pct) if t['side'] == 'BUY' else entry * (1 - self.be_offset_pct)))
-        if self._resize_sl(sym, t, actual_size):
+        if self._resize_sl(sym, t, actual_size, stop_price=new_sl):
             t['sl'] = new_sl
             t['be_done'] = True
             self.reject_stats["BE_MOVE"] += 1
@@ -1084,7 +1105,7 @@ class MSNRBot:
                 self.reject_stats["PARTIAL"] += 1
                 logger.info(f"💰 Partial TP1 {sym} | остаток {actual}")
                 self.send_tg(f"💰 {sym}: +{self.partial_r}R на половине")
-                if self._resize_sl(sym, t, actual):
+                if self._move_sl_to_breakeven(sym, t, actual):
                     t['partial_done'] = True
                 else:
                     continue
@@ -1109,6 +1130,60 @@ class MSNRBot:
                 hit = mark <= entry - self.be_trigger_r * risk
             if not hit: continue
             self._move_sl_to_breakeven(sym, t, actual)
+
+    def _current_atr(self, sym, period=None):
+        period = period or getattr(self, 'atr_trail_period', 14)
+        df = self.get_data(sym, self.ltf, limit=period + 2)
+        dfc = self._closed_frame(df)
+        if len(dfc) < period + 1:
+            return None
+        previous_close = dfc['close'].shift(1)
+        true_range = pd.concat([
+            dfc['high'] - dfc['low'],
+            (dfc['high'] - previous_close).abs(),
+            (dfc['low'] - previous_close).abs(),
+        ], axis=1).max(axis=1)
+        value = float(true_range.rolling(period).mean().iloc[-1])
+        return value if np.isfinite(value) and value > 0 else None
+
+    def _manage_atr_trailing(self):
+        for sym, trade in list(self.open_trades.items()):
+            if not trade.get('partial_done'):
+                continue
+            actual = self._get_actual_position_size(sym)
+            if actual <= 0:
+                continue
+            atr = self._current_atr(sym)
+            if atr is None:
+                continue
+            try:
+                mark = float(self.ex.fetch_ticker(self._norm(sym))['last'])
+            except Exception:
+                continue
+            entry = float(trade['entry'])
+            current_sl = float(trade['sl'])
+            if trade['side'] == 'BUY':
+                if mark <= entry:
+                    continue
+                candidate = mark - getattr(self, 'atr_trail_mult', 1.0) * atr
+                new_sl = max(current_sl, candidate, entry * (1 + self.be_offset_pct))
+                if new_sl >= mark:
+                    continue
+            else:
+                if mark >= entry:
+                    continue
+                candidate = mark + getattr(self, 'atr_trail_mult', 1.0) * atr
+                new_sl = min(current_sl, candidate, entry * (1 - self.be_offset_pct))
+                if new_sl <= mark:
+                    continue
+            rounded_sl = float(self.ex.price_to_precision(self._norm(sym), new_sl))
+            if trade['side'] == 'BUY' and rounded_sl <= current_sl:
+                continue
+            if trade['side'] == 'SELL' and rounded_sl >= current_sl:
+                continue
+            if self._resize_sl(sym, trade, actual, stop_price=rounded_sl):
+                trade['trail_active'] = True
+                self._save_state()
 
     def _monitor_closed_positions(self):
         for sym in self.symbols:
@@ -1283,7 +1358,7 @@ class MSNRBot:
     def _msnr_signal(self, sym):
         df = self.get_data(sym, self.ltf, limit=220)
         if len(df) < 100: return self._rej("NO_ZONE")
-        dfc = df.iloc[:-1]
+        dfc = self._closed_frame(df)
         if len(dfc) < 100: return self._rej("NO_ZONE")
         pc = dfc['close'].shift(1)
         tr = pd.concat([dfc['high']-dfc['low'], (dfc['high']-pc).abs(), (dfc['low']-pc).abs()], axis=1).max(axis=1)
@@ -1352,16 +1427,14 @@ class MSNRBot:
                 adx_val, adx_src = self._get_adx_h4(sym)
             else:
                 adx_src = ctx.get('adx_src', 'unknown')
-            # --- Гистерезис режима ---
-            if adx_val is None:
-                self.current_mode = self._last_regime.get(sym, 'limit')
-            elif adx_val > 35:
-                self.current_mode = 'limit'
-            elif adx_val < 25:
-                self.current_mode = 'market'
-            else:
-                self.current_mode = self._last_regime.get(sym, 'limit')
-            self._last_regime[sym] = self.current_mode
+            mode = adx_entry_mode(adx_val, self._last_regime.get(sym, 'limit'))
+            if mode == 'chop':
+                self._last_regime[sym] = 'chop'
+                return self._rej('NO_CHOP')
+            if mode == 'unknown':
+                return self._rej('NO_TREND')
+            self.current_mode = mode
+            self._last_regime[sym] = mode
             pattern = None
             if self.current_mode == 'market':
                 pattern = self._detect_confirmation(dfc, trend, {'top': z_top, 'bottom': z_bot}, atr15)
@@ -1452,6 +1525,8 @@ class MSNRBot:
         return cnt < self.max_per_cluster
 
     def analyze(self, sym, open_positions):
+        if sym not in self.symbols:
+            return None
         utc_now = datetime.now(timezone.utc)
         utc_date = utc_now.date()
         if self.current_utc_day != utc_date:
@@ -1494,7 +1569,8 @@ class MSNRBot:
         return None
 
     def open_trade(self, data):
-        if not data or 'side' not in data: return False
+        if not data or 'side' not in data or data.get('symbol') not in self.symbols:
+            return False
         sym = data['symbol']; side = data['side']
         sl_price = float(data.get('sl_price') or 0)
         tp_price = float(data.get('tp_price') or 0)
@@ -1618,6 +1694,7 @@ class MSNRBot:
                 self._monitor_pending()
                 self._manage_partial()
                 self._manage_breakeven()
+                self._manage_atr_trailing()
                 self._manage_time_stop()
                 self._monitor_closed_positions()
                 open_positions = self.count_positions()

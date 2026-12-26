@@ -3,7 +3,7 @@ from dataclasses import dataclass
 from typing import Mapping
 
 
-DEFAULT_RISK_BY_PAIR = {
+RESEARCH_RISK_BY_PAIR = {
     "DOGE/USDT": 0.40,
     "BTC/USDT": 0.30,
     "BNB/USDT": 0.30,
@@ -13,6 +13,12 @@ DEFAULT_RISK_BY_PAIR = {
     "AVAX/USDT": 0.25,
     "SOL/USDT": 0.25,
     "ETH/USDT": 0.20,
+}
+
+OOS_QUALIFIED_SYMBOLS: list[str] = []
+DEFAULT_RISK_BY_PAIR = {
+    symbol: RESEARCH_RISK_BY_PAIR[symbol]
+    for symbol in OOS_QUALIFIED_SYMBOLS
 }
 
 

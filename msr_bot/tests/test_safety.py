@@ -5,7 +5,7 @@ from datetime import datetime, timezone
 import pytest
 
 import msr_bot.live as live_module
-from msr_bot.config import DEFAULT_RISK_BY_PAIR, load_safety_settings
+from msr_bot.config import DEFAULT_RISK_BY_PAIR, RESEARCH_RISK_BY_PAIR, load_safety_settings
 from msr_bot.live import MSNRBot
 from msr_bot.risk import calculate_position_size
 
@@ -172,7 +172,7 @@ def test_safety_defaults_and_real_trading_opt_in():
 
 
 def test_differentiated_risk_by_pair():
-    assert DEFAULT_RISK_BY_PAIR == {
+    assert RESEARCH_RISK_BY_PAIR == {
         "DOGE/USDT": 0.40,
         "BTC/USDT": 0.30,
         "BNB/USDT": 0.30,
@@ -183,7 +183,8 @@ def test_differentiated_risk_by_pair():
         "SOL/USDT": 0.25,
         "ETH/USDT": 0.20,
     }
-    for symbol, risk_pct in DEFAULT_RISK_BY_PAIR.items():
+    assert DEFAULT_RISK_BY_PAIR == {}
+    for symbol, risk_pct in RESEARCH_RISK_BY_PAIR.items():
         size, risk_usdt, distance = calculate_position_size(
             10000, 100, 99, risk_pct, 100000, lambda value: value,
         )
@@ -234,7 +235,7 @@ def test_breakeven_trigger_is_2r():
     assert calls == [("BTC/USDT", 5)]
 
 
-def test_partial_tp_waits_for_2r_before_breakeven():
+def test_partial_tp_moves_to_breakeven_immediately():
     bot = make_bot()
     bot.use_partial_tp = True
     bot.partial_pct = 0.5
@@ -243,12 +244,14 @@ def test_partial_tp_waits_for_2r_before_breakeven():
         "side": "BUY", "entry": 100, "sl": 90, "size_rest": 5, "partial_done": False,
     }
     bot._get_actual_position_size = lambda symbol: 5
-    bot._resize_sl = lambda symbol, trade, actual: True
-    bot._move_sl_to_breakeven = lambda *args: pytest.fail("BE moved before 2R")
+    bot._resize_sl = lambda *args, **kwargs: pytest.fail("partial must use breakeven resize")
+    be_calls = []
+    bot._move_sl_to_breakeven = lambda symbol, trade, actual: be_calls.append((symbol, actual)) or True
     bot.reject_stats = {"PARTIAL": 0}
     bot.send_tg = lambda message: None
     bot._save_state = lambda: None
     bot._manage_partial()
+    assert be_calls == [("BTC/USDT", 5)]
     assert bot.open_trades["BTC/USDT"]["partial_done"] is True
 
 
@@ -293,6 +296,27 @@ def test_balance_uses_usdt_in_real_mode_not_vst():
     assert bot.get_balance() == 100
 
 
+def test_atr_trailing_moves_only_favorably_after_partial():
+    exchange = FakeExchange()
+    exchange.ticker_price = 120
+    bot = make_bot(exchange)
+    bot.be_offset_pct = 0.0007
+    bot.atr_trail_mult = 1.0
+    bot.open_trades["BTC/USDT"] = {
+        "side": "BUY", "entry": 100, "sl": 100.07, "partial_done": True,
+    }
+    bot._get_actual_position_size = lambda symbol: 5
+    bot._current_atr = lambda symbol: 2.0
+    trail_calls = []
+    bot._resize_sl = lambda symbol, trade, actual, stop_price=None: trail_calls.append(stop_price) or True
+    bot._save_state = lambda: None
+    bot._manage_atr_trailing()
+    assert trail_calls == [118.0]
+    exchange.ticker_price = 101
+    bot._manage_atr_trailing()
+    assert trail_calls == [118.0]
+
+
 def test_pending_foreign_position_is_not_adopted():
     exchange = FakeExchange(
         positions=[{"symbol": "BTC/USDT:USDT", "contracts": 20, "side": "long"}],
@@ -306,3 +330,13 @@ def test_pending_foreign_position_is_not_adopted():
     bot._monitor_pending()
     assert bot.ex.cancelled == []
     assert "BTC/USDT" in bot.pending
+
+
+def test_empty_oos_universe_blocks_analyze_and_open_trade(monkeypatch):
+    monkeypatch.setenv("USE_SANDBOX", "True")
+    monkeypatch.setenv("ALLOW_LIVE_TRADING", "False")
+    bot = MSNRBot(exchange=object(), binance_exchange=object(), initialize=False)
+    assert bot.symbols == []
+    assert bot.risk_by_pair == {}
+    assert bot.analyze("BTC/USDT", 0) is None
+    assert not bot.open_trade({"symbol": "BTC/USDT", "side": "BUY"})
