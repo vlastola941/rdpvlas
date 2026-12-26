@@ -1,0 +1,18 @@
+[project]
+name = "msr-bot"
+version = "1.9.6"
+description = "Sandbox-first MSNR SNR/OCL/FVG research and execution bot"
+requires-python = ">=3.11"
+dependencies = [
+  "ccxt>=4.5.99",
+  "pandas>=2.0",
+  "numpy>=1.26",
+  "requests>=2.31",
+  "python-dotenv>=1.0",
+]
+
+[project.optional-dependencies]
+test = ["pytest>=8.0"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
