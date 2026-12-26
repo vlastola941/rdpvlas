@@ -1,0 +1,44 @@
+; Sorokafin reference v2.20 preset
+; Symbol: GBPUSD; chart timeframe: H4
+; Supplied MT5 backtest period: 2024.11.03-2026.12.18
+; Risk: 1.0% per trade; verify loaded inputs in MT5 before use.
+InpEnableCross=false
+InpEnableCube=true
+InpEnableLiquidity=false
+InpEnableReversal=false
+InpCrossEntryUseOpen=false
+InpCrossMinBodyATR=0.0
+InpCrossStopBufferATR=0.0
+InpCrossTPR=3.75
+InpReversalTargetR=2.5
+InpReversalStopR=1.0
+InpCubeUseLimit=true
+InpCubeMinBodyATR=0.0
+InpCubeRewardMultiple=1.75
+InpCubeStopBufferATR=0.5
+InpCubeTrailATR=1.5
+InpCubeMaxWaitBars=12
+InpLiquidityUseWick=false
+InpLiquidityImpulseATR=1.5
+InpLiquidityRewardMultiple=1.5
+InpLiquidityFractalBars=5
+InpLiquidityStopBufferATR=0.25
+InpLiquidityMaxWaitBars=12
+InpLiquidityTrailATR=1.5
+InpPartialCloseRatio=0.60
+InpTimeframe=16386
+InpAtrPeriod=14
+InpUseSessionFilter=true
+InpSessionStartHour=7
+InpSessionEndHour=21
+InpTrendEmaPeriod=100
+InpMaxVisualObjects=10
+InpTrailThrottleSec=2.5
+InpRiskPercent=1.0
+InpMaxSpreadPoints=60.0
+InpMaxDailyLossPct=2.0
+InpMaxDrawdownPct=20.0
+InpMaxPositions=1
+InpMagicNumber=20269923
+InpDeviationPoints=30
+InpOrderExpiryMinutes=240
