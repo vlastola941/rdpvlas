@@ -3,7 +3,7 @@ import pandas as pd
 import pytest
 
 from martin_luk_sorokafin_research.backtest import ActiveTrade, BacktestConfig, BacktestEngine, run_backtest, summarize_trades
-from martin_luk_sorokafin_research.compare import real_data_variant_configs, tweak_combination_configs, variant_configs
+from martin_luk_sorokafin_research.compare import real_data_variant_configs, validation_variant_configs, tweak_combination_configs, variant_configs
 from martin_luk_sorokafin_research.filters import HybridFilterConfig, closing_range_allows, regime_allows
 from martin_luk_sorokafin_research.pyramiding import PyramidingConfig, pyramid_trigger_reached, weighted_entry
 from martin_luk_sorokafin_research.risk import AntiTiltConfig, RiskTracker, SlowScaleConfig
@@ -187,3 +187,23 @@ def test_real_study_grid_has_independent_regime_and_tweak_flags():
     combined = configs["anti_tilt+pyramiding+closing_range_0.65+regime"]
     assert combined.anti_tilt.enabled and combined.pyramiding.enabled
     assert combined.filters.use_closing_range and combined.filters.use_regime_filter
+
+
+def test_validation_study_contains_only_the_four_requested_variants():
+    configs = validation_variant_configs(BacktestConfig())
+    assert tuple(configs) == (
+        "baseline",
+        "regime",
+        "closing_range_0.60+regime",
+        "anti_tilt+closing_range_0.60+regime",
+    )
+    assert not configs["baseline"].filters.use_regime_filter
+    assert configs["regime"].filters.use_regime_filter
+    assert configs["closing_range_0.60+regime"].filters.use_closing_range
+    assert not configs["closing_range_0.60+regime"].anti_tilt.enabled
+    combined = configs["anti_tilt+closing_range_0.60+regime"]
+    assert combined.anti_tilt.enabled
+    assert combined.filters.use_closing_range
+    assert combined.filters.closing_range_threshold == pytest.approx(0.60)
+    assert combined.filters.use_regime_filter
+    assert not combined.pyramiding.enabled

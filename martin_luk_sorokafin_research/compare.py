@@ -76,6 +76,17 @@ def real_data_variant_configs(
     return output
 
 
+def validation_variant_configs(base: BacktestConfig) -> dict[str, BacktestConfig]:
+    configs = real_data_variant_configs(base, thresholds=(0.60,), regime_period=base.filters.regime_period)
+    names = (
+        "baseline",
+        "regime",
+        "closing_range_0.60+regime",
+        "anti_tilt+closing_range_0.60+regime",
+    )
+    return {name: configs[name] for name in names}
+
+
 def variant_configs(base: BacktestConfig) -> dict[str, BacktestConfig]:
     clean = filters_with(base.filters)
     clean_base = replace(
@@ -225,6 +236,7 @@ def main(argv: list[str] | None = None):
     parser.add_argument("--slippage-bps", type=float, default=None, help="adverse slippage per execution in basis points")
     parser.add_argument("--spread-bps", type=float, default=None, help="spread cost per execution in basis points")
     parser.add_argument("--real-study", action="store_true", help="run the Closing Range grid with and without the regime filter")
+    parser.add_argument("--validation-study", action="store_true", help="run the four forex validation variants")
     parser.add_argument("--closing-range-thresholds", type=float, nargs="+", default=None, help="Closing Range grid; implies --real-study")
     parser.add_argument("--regime-filter", action="store_true", help="with --real-study, show only regime-enabled variants")
     parser.add_argument("--regime-period", type=int, default=200, help="SMA lookback in bars for the regime filter")
@@ -232,6 +244,8 @@ def main(argv: list[str] | None = None):
     input_metadata = {}
     if args.regime_filter and not (args.real_study or args.closing_range_thresholds):
         parser.error("--regime-filter requires --real-study or --closing-range-thresholds")
+    if args.validation_study and (args.real_study or args.closing_range_thresholds or args.regime_filter):
+        parser.error("--validation-study cannot be combined with --real-study, a threshold grid or --regime-filter")
     if args.synthetic_smoke:
         frame = synthetic_frame(args.periods, args.seed)
         source_name = "synthetic"
@@ -255,7 +269,7 @@ def main(argv: list[str] | None = None):
         frame = read_ohlcv_csv(args.input)
         input_metadata = _read_input_metadata(args.input)
         source_name = "csv"
-    real_cost_defaults = args.ticker is not None or args.real_study or args.closing_range_thresholds is not None
+    real_cost_defaults = args.ticker is not None or args.real_study or args.validation_study or args.closing_range_thresholds is not None
     fee_bps = args.fee_bps if args.fee_bps is not None else (1.0 if real_cost_defaults else 0.0)
     slippage_bps = args.slippage_bps if args.slippage_bps is not None else (2.0 if real_cost_defaults else 0.0)
     spread_bps = args.spread_bps if args.spread_bps is not None else (1.0 if real_cost_defaults else 0.0)
@@ -268,7 +282,9 @@ def main(argv: list[str] | None = None):
         filters=HybridFilterConfig(symbol=symbol, regime_period=args.regime_period),
     )
     levels = _read_option_levels(args.option_levels)
-    if args.real_study or args.closing_range_thresholds is not None:
+    if args.validation_study:
+        variants = validation_variant_configs(config)
+    elif args.real_study or args.closing_range_thresholds is not None:
         thresholds = args.closing_range_thresholds or (0.60, 0.65, 0.70)
         variants = real_data_variant_configs(config, thresholds=thresholds, regime_period=args.regime_period)
         if args.regime_filter:
@@ -297,7 +313,8 @@ def main(argv: list[str] | None = None):
             "slippage_bps": slippage_bps,
             "spread_bps": spread_bps,
             "regime_period": args.regime_period,
-            "closing_range_thresholds": args.closing_range_thresholds or ([0.60, 0.65, 0.70] if args.real_study else []),
+            "closing_range_thresholds": args.closing_range_thresholds
+            or ([0.60, 0.65, 0.70] if args.real_study else ([0.60] if args.validation_study else [])),
         }
         output.write_text(json.dumps({"metadata": metadata, "summary": summary, "folds": rows}, indent=2, default=str), encoding="utf-8")
     return summary

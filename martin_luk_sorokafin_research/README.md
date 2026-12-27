@@ -54,7 +54,9 @@ python -m martin_luk_sorokafin_research.compare \
   --output /tmp/qqq-real-study.json
 ```
 
-`--real-study` runs the `0.60`, `0.65` and `0.70` Closing Range grid with and without `use_regime_filter` (SMA200 by default; set `--regime-period 30` with weekly data for a 30-week MA). `--raw-prices` disables Yahoo adjclose adjustment. The exact fixed QQQ cache and its source/hash are in `data/QQQ_1d.csv` and `data/QQQ_1d.meta.json`; use `--input martin_luk_sorokafin_research/data/QQQ_1d.csv` from the repository root for an offline reproduction. See [the tweaks report](../docs/RISK_AND_ENTRY_TWEAKS_RESEARCH.md) for the real-data tables, fold stability and the no-production-approval verdict. Current offline suite: **46 passed**.
+`--real-study` runs the `0.60`, `0.65` and `0.70` Closing Range grid with and without `use_regime_filter` (SMA200 by default; set `--regime-period 30` with weekly data for a 30-week MA). `--raw-prices` disables Yahoo adjclose adjustment. The exact fixed QQQ cache and its source/hash are in `data/QQQ_1d.csv` and `data/QQQ_1d.meta.json`; use `--input martin_luk_sorokafin_research/data/QQQ_1d.csv` from the repository root for an offline reproduction. See [the tweaks report](../docs/RISK_AND_ENTRY_TWEAKS_RESEARCH.md) for the real-data tables, fold stability and the no-production-approval verdict. Current offline suite: **47 passed**.
+
+For the four-variant Forex/gold validation, use `--validation-study` with `--folds 5` and the desired Yahoo ticker. The summary and limitations are in [the Forex validation report](../docs/FOREX_VALIDATION.md).
 
 ## Main API
 
