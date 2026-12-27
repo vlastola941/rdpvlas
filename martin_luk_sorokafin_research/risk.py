@@ -55,16 +55,17 @@ def calculate_position_size(
     max_volume: float = 100.0,
     fee_bps: float = 0.0,
     slippage_bps: float = 0.0,
+    spread_bps: float = 0.0,
 ) -> float:
     if min(equity, entry_price, stop_price, risk_percent, contract_size, volume_step, min_volume) <= 0:
         return 0.0
-    if max_volume < min_volume or fee_bps < 0 or slippage_bps < 0:
+    if max_volume < min_volume or min(fee_bps, slippage_bps, spread_bps) < 0:
         return 0.0
     stop_distance = abs(entry_price - stop_price)
     if stop_distance <= 0:
         return 0.0
     notional = entry_price * contract_size
-    estimated_cost = stop_distance * contract_size + 2 * notional * (fee_bps + slippage_bps) / 10000
+    estimated_cost = stop_distance * contract_size + 2 * notional * (fee_bps + slippage_bps + spread_bps) / 10000
     if estimated_cost <= 0:
         return 0.0
     requested = equity * risk_percent / 100.0 / estimated_cost

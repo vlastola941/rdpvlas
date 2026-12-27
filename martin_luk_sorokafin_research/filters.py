@@ -31,12 +31,16 @@ class HybridFilterConfig:
     option_min_reward_r: float = 1.5
     use_closing_range: bool = False
     closing_range_threshold: float = 0.8
+    use_regime_filter: bool = False
+    regime_period: int = 200
 
     def __post_init__(self):
         if self.max_ema_spread_atr < 0 or self.parabolic_atr <= 0 or self.volume_multiplier <= 0:
             raise ValueError("invalid Martin Luk filter thresholds")
         if self.volume_period < 1 or self.atr_period < 1 or self.option_max_age_seconds < 0 or self.option_min_reward_r <= 0:
             raise ValueError("invalid Martin Luk lookback or option settings")
+        if self.regime_period < 2:
+            raise ValueError("regime period must be at least two bars")
         if not 0 < self.closing_range_threshold <= 1:
             raise ValueError("closing range threshold must be between zero and one")
 
@@ -140,6 +144,20 @@ def closing_range_allows(frame: pd.DataFrame, index: int, direction: str, thresh
     if direction == "LONG":
         return (close - low) / range_ >= threshold
     return (high - close) / range_ >= threshold
+
+
+def regime_allows(frame: pd.DataFrame, index: int, direction: str, period: int = 200) -> bool:
+    direction = _direction(direction)
+    if index < 0 or index >= len(frame) or period < 2 or index + 1 < period:
+        return False
+    data = prepare_frame(frame)
+    close = float(data["close"].iloc[index])
+    sma = float(data["close"].iloc[index + 1 - period : index + 1].mean())
+    if not math.isfinite(sma) or sma <= 0:
+        return False
+    if direction == "LONG":
+        return close > sma
+    return close < sma
 
 
 def parabolic_extension_atr(frame: pd.DataFrame, index: int, atr_period: int = 14) -> float:
@@ -368,6 +386,8 @@ def _apply_hybrid_filters_unchecked(
         reasons.append("EMA_PULLBACK")
     if config.use_closing_range and not closing_range_allows(frame, index, direction, config.closing_range_threshold):
         reasons.append("CLOSING_RANGE")
+    if config.use_regime_filter and not regime_allows(frame, index, direction, config.regime_period):
+        reasons.append("REGIME_FILTER")
     if config.use_parabolic_guard and not parabolic_guard_allows(frame, index, direction, config.parabolic_atr, config.atr_period):
         reasons.append("PARABOLIC_GUARD")
     if config.use_volume_confirmation and not volume_confirmed_ema_break(

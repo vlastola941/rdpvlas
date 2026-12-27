@@ -36,7 +36,7 @@ The comparison includes clean Cube, clean Liquidity, clean Combined, each filter
 
 ## Risk and entry tweaks
 
-The default-off anti-tilt, Closing Range and pyramiding flags can be tested independently or in all eight combinations:
+The default-off anti-tilt, Closing Range, pyramiding and SMA regime flags can be tested independently. The original eight-combination synthetic smoke command remains available:
 
 ```bash
 python -m martin_luk_sorokafin_research.compare \
@@ -44,12 +44,23 @@ python -m martin_luk_sorokafin_research.compare \
   --output /tmp/risk-entry-tweaks-full.json
 ```
 
-Use `--folds 3` for walk-forward stability. See [the tweaks report](../docs/RISK_AND_ENTRY_TWEAKS_RESEARCH.md) for metric definitions, the full comparison table and the honest recommendation. Current offline suite: **37 passed**.
+For real historical data, `compare` can download a Yahoo Finance ticker or read a fixed OHLCV CSV. Costs are configured per execution with `--fee-bps`, `--spread-bps` and `--slippage-bps`:
+
+```bash
+python -m martin_luk_sorokafin_research.compare \
+  --ticker QQQ --interval 1d --start 2015-01-01 --end 2026-12-27 \
+  --cache /tmp/QQQ_1d.csv --folds 5 --real-study \
+  --fee-bps 1 --spread-bps 1 --slippage-bps 2 \
+  --output /tmp/qqq-real-study.json
+```
+
+`--real-study` runs the `0.60`, `0.65` and `0.70` Closing Range grid with and without `use_regime_filter` (SMA200 by default; set `--regime-period 30` with weekly data for a 30-week MA). `--raw-prices` disables Yahoo adjclose adjustment. The exact fixed QQQ cache and its source/hash are in `data/QQQ_1d.csv` and `data/QQQ_1d.meta.json`; use `--input martin_luk_sorokafin_research/data/QQQ_1d.csv` from the repository root for an offline reproduction. See [the tweaks report](../docs/RISK_AND_ENTRY_TWEAKS_RESEARCH.md) for the real-data tables, fold stability and the no-production-approval verdict. Current offline suite: **46 passed**.
 
 ## Main API
 
 - `indicators.py`: EMA 9/21/50, ATR, clustered spread and volume spike.
-- `filters.py`: pullback reclaim, parabolic guard, Closing Range, UTAD fakeout, option levels and filter decisions.
+- `filters.py`: pullback reclaim, parabolic guard, Closing Range, SMA regime filter, UTAD fakeout, option levels and filter decisions.
+- `market_data.py`: Yahoo chart OHLCV download, adjusted/raw parsing, closed-bar filtering and CSV cache I/O.
 - `models.py`: closed-bar Cube/Liquidity signal generation.
 - `risk.py`: slow-scale/anti-tilt risk and stop-based position sizing.
 - `pyramiding.py`: ATR/R triggers, addition sizing and weighted-entry calculation.

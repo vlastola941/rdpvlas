@@ -37,6 +37,7 @@ class BacktestConfig:
     symbol: str = ""
     anti_tilt: AntiTiltConfig = field(default_factory=AntiTiltConfig)
     pyramiding: PyramidingConfig = field(default_factory=PyramidingConfig)
+    spread_bps: float = 0.0
 
     def __post_init__(self):
         if not self.models or any(model not in {"cube", "liquidity"} for model in self.models):
@@ -49,7 +50,7 @@ class BacktestConfig:
             raise ValueError("invalid exit configuration")
         if min(self.contract_size, self.volume_step, self.min_volume) <= 0 or self.max_volume < self.min_volume:
             raise ValueError("invalid instrument configuration")
-        if min(self.fee_bps, self.slippage_bps) < 0 or self.max_drawdown_pct <= 0 or self.max_daily_loss_pct <= 0:
+        if min(self.fee_bps, self.slippage_bps, self.spread_bps) < 0 or self.max_drawdown_pct <= 0 or self.max_daily_loss_pct <= 0:
             raise ValueError("costs cannot be negative and risk limits must be positive")
 
 
@@ -73,6 +74,10 @@ class ActiveTrade:
     initial_stop: float = 0.0
     initial_quantity: float = 0.0
     pyramid_count: int = 0
+    entry_costs: float = 0.0
+    entry_slippage_costs: float = 0.0
+    slippage_cost: float = 0.0
+    entry_notional: float = 0.0
 
 
 def _sign(direction: str) -> int:
@@ -95,6 +100,8 @@ def summarize_trades(trades: list[dict], initial_equity: float, equity_curve: pd
             "sharpe": 0.0,
             "net_pnl_usdt": 0.0,
             "costs_usdt": 0.0,
+            "slippage_usdt": 0.0,
+            "total_costs_usdt": 0.0,
         }
     pnls = np.array([trade["net_pnl"] for trade in trades], dtype=float)
     if equity_curve is None or equity_curve.empty:
@@ -119,6 +126,10 @@ def summarize_trades(trades: list[dict], initial_equity: float, equity_curve: pd
         "sharpe": sharpe,
         "net_pnl_usdt": float(pnls.sum()),
         "costs_usdt": float(sum(trade.get("costs", 0.0) for trade in trades)),
+        "slippage_usdt": float(sum(trade.get("slippage_cost", 0.0) for trade in trades)),
+        "total_costs_usdt": float(
+            sum(trade.get("costs", 0.0) + trade.get("slippage_cost", 0.0) for trade in trades)
+        ),
     }
 
 
@@ -200,35 +211,60 @@ class BacktestEngine:
         drawdown = (self.peak_equity - self.equity) / self.peak_equity * 100
         return daily_loss < self.config.max_daily_loss_pct and drawdown < self.config.max_drawdown_pct
 
-    def _pnl(self, trade: ActiveTrade, exit_price: float, quantity: float) -> tuple[float, float]:
-        gross = _sign(trade.direction) * (exit_price - trade.entry) * quantity * self.config.contract_size
-        notional = trade.entry * quantity * self.config.contract_size
-        costs = 2 * notional * (self.config.fee_bps + self.config.slippage_bps) / 10000
-        return gross - costs, costs
+    def _entry_price(self, raw_price: float, direction: str) -> float:
+        if not self.config.slippage_bps:
+            return raw_price
+        return raw_price * (1 + _sign(direction) * self.config.slippage_bps / 10000)
+
+    def _exit_price(self, raw_price: float, direction: str) -> float:
+        if not self.config.slippage_bps:
+            return raw_price
+        return raw_price * (1 - _sign(direction) * self.config.slippage_bps / 10000)
 
     def _register_exit(self, trade: ActiveTrade, exit_price: float, quantity: float):
-        pnl, costs = self._pnl(trade, exit_price, quantity)
+        raw_exit = float(exit_price)
+        actual_exit = self._exit_price(raw_exit, trade.direction)
+        open_quantity = trade.remaining
+        fraction = min(1.0, max(0.0, quantity / open_quantity)) if open_quantity > 0 else 0.0
+        allocated_entry_costs = trade.entry_costs * fraction
+        allocated_entry_slippage = trade.entry_slippage_costs * fraction
+        trade.entry_costs -= allocated_entry_costs
+        trade.entry_slippage_costs -= allocated_entry_slippage
+        exit_notional = actual_exit * quantity * self.config.contract_size
+        exit_costs = exit_notional * (self.config.fee_bps + self.config.spread_bps) / 10000
+        gross = _sign(trade.direction) * (actual_exit - trade.entry) * quantity * self.config.contract_size
+        pnl = gross - allocated_entry_costs - exit_costs
+        slippage = allocated_entry_slippage + abs(actual_exit - raw_exit) * quantity * self.config.contract_size
         self.equity += pnl
         self.tracker.sync_equity(self.equity)
         self.peak_equity = max(self.peak_equity, self.equity)
         trade.pnl_accum += pnl
-        trade.costs += costs
+        trade.costs += allocated_entry_costs + exit_costs
+        trade.slippage_cost += slippage
         trade.remaining = max(0.0, trade.remaining - quantity)
         if trade.remaining > 1e-12:
             return False
+        trade.remaining = 0.0
+        trade.entry_costs = 0.0
+        trade.entry_slippage_costs = 0.0
         self.tracker.register_round_trip(trade.pnl_accum)
-        denominator = trade.entry * trade.quantity * self.config.contract_size
+        denominator = trade.entry_notional or trade.entry * trade.quantity * self.config.contract_size
         self.trades.append(
             {
                 "position_id": trade.position_id,
                 "model": trade.model,
                 "direction": trade.direction,
                 "entry_price": trade.entry,
-                "exit_price": exit_price,
+                "exit_price": actual_exit,
+                "raw_exit_price": raw_exit,
                 "net_pnl": trade.pnl_accum,
                 "return_pct": trade.pnl_accum / denominator * 100 if denominator > 0 else 0.0,
                 "risk_pct": trade.risk_pct,
                 "costs": trade.costs,
+                "slippage_cost": trade.slippage_cost,
+                "total_costs": trade.costs + trade.slippage_cost,
+                "quantity": trade.quantity,
+                "entry_notional": trade.entry_notional,
                 "initial_entry": trade.initial_entry or trade.entry,
                 "average_entry": trade.entry,
                 "pyramid_count": trade.pyramid_count,
@@ -301,9 +337,8 @@ class BacktestEngine:
         if signal is None or self.active is not None:
             return
         row = self.work.iloc[index]
-        entry = float(row["open"])
-        if self.config.slippage_bps:
-            entry *= 1 + self.config.slippage_bps / 10000 if signal.direction == "LONG" else 1 - self.config.slippage_bps / 10000
+        raw_entry = float(row["open"])
+        entry = self._entry_price(raw_entry, signal.direction)
         stop = signal.stop
         target = entry + _sign(signal.direction) * signal.target_offset
         if entry <= 0 or stop <= 0 or target <= 0:
@@ -343,10 +378,14 @@ class BacktestEngine:
             self.config.max_volume,
             self.config.fee_bps,
             self.config.slippage_bps,
+            self.config.spread_bps,
         )
         if quantity <= 0:
             self.rejections["INVALID_VOLUME"] += 1
             return
+        entry_notional = entry * quantity * self.config.contract_size
+        entry_costs = entry_notional * (self.config.fee_bps + self.config.spread_bps) / 10000
+        entry_slippage_costs = abs(entry - raw_entry) * quantity * self.config.contract_size
         self.position_counter += 1
         self.active = ActiveTrade(
             position_id=self.position_counter,
@@ -363,6 +402,9 @@ class BacktestEngine:
             initial_entry=entry,
             initial_stop=stop,
             initial_quantity=quantity,
+            entry_costs=entry_costs,
+            entry_slippage_costs=entry_slippage_costs,
+            entry_notional=entry_notional,
         )
 
     def _evaluate_pyramid(self, index: int):
@@ -386,9 +428,8 @@ class BacktestEngine:
         if trade is None or not config.enabled or trade.partial_done or trade.pyramid_count >= config.max_additions:
             return
         row = self.work.iloc[index]
-        add_price = float(row["open"])
-        if config.enabled and self.config.slippage_bps:
-            add_price *= 1 + self.config.slippage_bps / 10000 if trade.direction == "LONG" else 1 - self.config.slippage_bps / 10000
+        raw_add_price = float(row["open"])
+        add_price = self._entry_price(raw_add_price, trade.direction)
         atr_value = float(self.work.iloc[index - 1]["atr"]) if index > 0 else 0.0
         reference_entry = trade.initial_entry or trade.entry
         reference_stop = trade.initial_stop or trade.stop
@@ -415,11 +456,16 @@ class BacktestEngine:
             self.config.max_volume,
             self.config.fee_bps,
             self.config.slippage_bps,
+            self.config.spread_bps,
         )
         quantity = min(quantity, risk_quantity)
         if quantity < self.config.min_volume or trade.remaining + quantity > self.config.max_volume + 1e-12:
             self.rejections["PYRAMID_RISK_BLOCKED"] += 1
             return
+        add_notional = add_price * quantity * self.config.contract_size
+        trade.entry_costs += add_notional * (self.config.fee_bps + self.config.spread_bps) / 10000
+        trade.entry_slippage_costs += abs(add_price - raw_add_price) * quantity * self.config.contract_size
+        trade.entry_notional += add_notional
         average = weighted_entry(trade.entry, trade.remaining, add_price, quantity)
         entry_before = trade.entry
         total = trade.remaining + quantity
@@ -519,7 +565,16 @@ def walk_forward(
 
 def aggregate_walk_forward(results: list[dict]) -> dict:
     if not results:
-        return {"folds": 0, "trades": 0, "profit_factor": 0.0, "max_drawdown_pct": 0.0, "sharpe": 0.0}
+        return {
+            "folds": 0,
+            "trades": 0,
+            "profit_factor": 0.0,
+            "max_drawdown_pct": 0.0,
+            "sharpe": 0.0,
+            "positive_folds": 0,
+            "negative_folds": 0,
+            "fold_net_pnl_usdt": [],
+        }
     metrics = [result["metrics"] for result in results]
     trades = [trade for result in results for trade in result["trades"]]
     pooled = summarize_trades(trades, 10000.0) if trades else {"profit_factor": 0.0, "max_drawdown_pct": 0.0}
@@ -533,4 +588,8 @@ def aggregate_walk_forward(results: list[dict]) -> dict:
         "win_rate_pct": float(np.mean([item["win_rate_pct"] for item in metrics])),
         "expectancy_usdt": float(np.mean([item["expectancy_usdt"] for item in metrics])),
         "sharpe": float(np.mean([item.get("sharpe", 0.0) for item in metrics])),
+        "positive_folds": sum(item["net_pnl_usdt"] > 0 for item in metrics),
+        "negative_folds": sum(item["net_pnl_usdt"] < 0 for item in metrics),
+        "fold_net_pnl_usdt": [item["net_pnl_usdt"] for item in metrics],
+        "total_costs_usdt": sum(item.get("total_costs_usdt", item.get("costs_usdt", 0.0)) for item in metrics),
     }

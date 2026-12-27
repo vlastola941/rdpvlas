@@ -9,6 +9,7 @@ from .filters import (
     ema_pullback_reclaim,
     parabolic_guard_allows,
     parabolic_overheated,
+    regime_allows,
     utad_fakeout,
     volume_confirmed_ema_break,
 )
@@ -39,6 +40,7 @@ __all__ = [
     "parabolic_guard_allows",
     "parabolic_overheated",
     "pyramid_trigger_reached",
+    "regime_allows",
     "run_backtest",
     "scaled_risk_percent",
     "utad_fakeout",

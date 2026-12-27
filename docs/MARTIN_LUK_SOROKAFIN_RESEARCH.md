@@ -126,4 +126,4 @@ MetaEditor and Wine were not available in the sandbox. The MQL5 file has passed 
 PYTHONDONTWRITEBYTECODE=1 pytest -p no:cacheprovider martin_luk_sorokafin_research/tests -q
 ```
 
-Current result on this branch: **37 passed**. Tests cover deterministic indicators, all filters, volume/UTAD, option freshness and fail-closed behavior, risk scaling, next-bar backtest execution, walk-forward/ablation, synthetic CLI, and static MQL5 safety/API checks. No network requests or real orders are used by the tests.
+Current result on this branch: **46 passed**. Tests cover deterministic indicators, all filters, volume/UTAD, option freshness and fail-closed behavior, risk scaling, next-bar backtest execution, walk-forward/ablation, synthetic CLI, real-data parsing with mocked responses, and static MQL5 safety/API checks. No network requests or real orders are used by the tests.
