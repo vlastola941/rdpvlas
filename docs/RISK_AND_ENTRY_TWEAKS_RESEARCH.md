@@ -179,4 +179,4 @@ PYTHONDONTWRITEBYTECODE=1 /tmp/martin-luk-test-venv/bin/python -m pytest \
   -p no:cacheprovider martin_luk_sorokafin_research/tests -q
 ```
 
-Offline suite: **46 passed**. Tests cover the real-data parser with mocked responses, closed-bar filtering, CSV round trips, regime direction/no-lookahead, Closing Range grid variants, execution cost signs and double-count prevention, default-off baseline equivalence, anti-tilt, pyramiding and all previous research tests. The real QQQ comparison is a separate explicit run; unit tests make no network requests and place no orders.
+Offline suite: **47 passed**. Tests cover the real-data parser with mocked responses, closed-bar filtering, CSV round trips, regime direction/no-lookahead, Closing Range grid variants, execution cost signs and double-count prevention, default-off baseline equivalence, anti-tilt, pyramiding and all previous research tests. The real QQQ comparison is a separate explicit run; unit tests make no network requests and place no orders.
