@@ -9,7 +9,7 @@ from typing import Any, Mapping
 import numpy as np
 import pandas as pd
 
-from .indicators import ensure_indicators, volume_spike
+from .indicators import ensure_indicators, prepare_frame, volume_spike
 
 
 @dataclass(frozen=True)
@@ -29,12 +29,16 @@ class HybridFilterConfig:
     symbol: str = ""
     option_max_age_seconds: int = 900
     option_min_reward_r: float = 1.5
+    use_closing_range: bool = False
+    closing_range_threshold: float = 0.8
 
     def __post_init__(self):
         if self.max_ema_spread_atr < 0 or self.parabolic_atr <= 0 or self.volume_multiplier <= 0:
             raise ValueError("invalid Martin Luk filter thresholds")
         if self.volume_period < 1 or self.atr_period < 1 or self.option_max_age_seconds < 0 or self.option_min_reward_r <= 0:
             raise ValueError("invalid Martin Luk lookback or option settings")
+        if not 0 < self.closing_range_threshold <= 1:
+            raise ValueError("closing range threshold must be between zero and one")
 
 
 @dataclass(frozen=True)
@@ -120,6 +124,22 @@ def ema_pullback_reclaim(frame: pd.DataFrame, index: int, direction: str, atr_pe
     if direction == "LONG":
         return touched and float(current["close"]) > float(current["ema9"])
     return touched and float(current["close"]) < float(current["ema9"])
+
+
+def closing_range_allows(frame: pd.DataFrame, index: int, direction: str, threshold: float = 0.8) -> bool:
+    direction = _direction(direction)
+    if index < 0 or index >= len(frame) or not 0 < threshold <= 1:
+        return False
+    row = prepare_frame(frame).iloc[index]
+    high = float(row["high"])
+    low = float(row["low"])
+    close = float(row["close"])
+    range_ = high - low
+    if range_ <= 0:
+        return False
+    if direction == "LONG":
+        return (close - low) / range_ >= threshold
+    return (high - close) / range_ >= threshold
 
 
 def parabolic_extension_atr(frame: pd.DataFrame, index: int, atr_period: int = 14) -> float:
@@ -346,6 +366,8 @@ def _apply_hybrid_filters_unchecked(
         reasons.append("CLUSTERED_EMA")
     if config.use_ema_pullback and not ema_pullback_reclaim(frame, index, direction, config.atr_period):
         reasons.append("EMA_PULLBACK")
+    if config.use_closing_range and not closing_range_allows(frame, index, direction, config.closing_range_threshold):
+        reasons.append("CLOSING_RANGE")
     if config.use_parabolic_guard and not parabolic_guard_allows(frame, index, direction, config.parabolic_atr, config.atr_period):
         reasons.append("PARABOLIC_GUARD")
     if config.use_volume_confirmation and not volume_confirmed_ema_break(

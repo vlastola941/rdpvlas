@@ -10,7 +10,8 @@ import pandas as pd
 from .filters import HybridFilterConfig, apply_hybrid_filters
 from .indicators import ensure_indicators, prepare_frame
 from .models import ModelConfig, Signal, generate_base_signals
-from .risk import SlowScaleConfig, RiskTracker, calculate_position_size
+from .pyramiding import PyramidingConfig, pyramid_add_quantity, pyramid_trigger_reached, weighted_entry
+from .risk import AntiTiltConfig, SlowScaleConfig, RiskTracker, calculate_position_size
 
 
 @dataclass(frozen=True)
@@ -34,6 +35,8 @@ class BacktestConfig:
     max_drawdown_pct: float = 20.0
     max_daily_loss_pct: float = 5.0
     symbol: str = ""
+    anti_tilt: AntiTiltConfig = field(default_factory=AntiTiltConfig)
+    pyramiding: PyramidingConfig = field(default_factory=PyramidingConfig)
 
     def __post_init__(self):
         if not self.models or any(model not in {"cube", "liquidity"} for model in self.models):
@@ -65,6 +68,11 @@ class ActiveTrade:
     partial_done: bool = False
     pnl_accum: float = 0.0
     costs: float = 0.0
+    target_offset: float = 0.0
+    initial_entry: float = 0.0
+    initial_stop: float = 0.0
+    initial_quantity: float = 0.0
+    pyramid_count: int = 0
 
 
 def _sign(direction: str) -> int:
@@ -84,6 +92,7 @@ def summarize_trades(trades: list[dict], initial_equity: float, equity_curve: pd
             "profit_factor": 0.0,
             "max_drawdown_pct": 0.0,
             "expectancy_usdt": 0.0,
+            "sharpe": 0.0,
             "net_pnl_usdt": 0.0,
             "costs_usdt": 0.0,
         }
@@ -97,6 +106,9 @@ def summarize_trades(trades: list[dict], initial_equity: float, equity_curve: pd
     gross_profit = float(pnls[pnls > 0].sum())
     gross_loss = float(-pnls[pnls < 0].sum())
     profit_factor = gross_profit / gross_loss if gross_loss > 0 else (float("inf") if gross_profit > 0 else 0.0)
+    returns = np.array([trade["return_pct"] for trade in trades], dtype=float)
+    volatility = float(returns.std(ddof=1)) if len(returns) > 1 else 0.0
+    sharpe = float(returns.mean() / volatility * np.sqrt(len(returns))) if volatility > 0 else 0.0
     return {
         "trades": len(trades),
         "round_trips": len(trades),
@@ -104,6 +116,7 @@ def summarize_trades(trades: list[dict], initial_equity: float, equity_curve: pd
         "profit_factor": float(profit_factor),
         "max_drawdown_pct": float(drawdowns.max() * 100),
         "expectancy_usdt": float(pnls.mean()),
+        "sharpe": sharpe,
         "net_pnl_usdt": float(pnls.sum()),
         "costs_usdt": float(sum(trade.get("costs", 0.0) for trade in trades)),
     }
@@ -135,14 +148,17 @@ class BacktestEngine:
                 equity_growth_pct=config.risk_equity_growth_pct,
             ),
             config.initial_equity,
+            config.anti_tilt,
         )
         self.equity = config.initial_equity
         self.peak_equity = config.initial_equity
         self.day_start_equity = config.initial_equity
         self.current_day = None
         self.active: ActiveTrade | None = None
+        self.pyramid_pending: int | None = None
         self.position_counter = 0
         self.trades: list[dict] = []
+        self.pyramid_events: list[dict] = []
         self.curve: list[dict] = []
         self.rejections: Counter = Counter()
         self.option_levels = option_levels
@@ -213,6 +229,9 @@ class BacktestEngine:
                 "return_pct": trade.pnl_accum / denominator * 100 if denominator > 0 else 0.0,
                 "risk_pct": trade.risk_pct,
                 "costs": trade.costs,
+                "initial_entry": trade.initial_entry or trade.entry,
+                "average_entry": trade.entry,
+                "pyramid_count": trade.pyramid_count,
             }
         )
         self.active = None
@@ -312,7 +331,7 @@ class BacktestEngine:
         if not self._risk_allowed(self.work.index[index]):
             self.rejections["RISK_BLOCKED"] += 1
             return
-        risk_pct = self.tracker.risk_percent() if self.config.filters.use_slow_scale_risk else self.config.base_risk_pct
+        risk_pct = self.tracker.risk_percent(use_slow_scale=self.config.filters.use_slow_scale_risk)
         quantity = calculate_position_size(
             self.equity,
             entry,
@@ -340,6 +359,88 @@ class BacktestEngine:
             remaining=quantity,
             entry_index=index,
             risk_pct=risk_pct,
+            target_offset=signal.target_offset,
+            initial_entry=entry,
+            initial_stop=stop,
+            initial_quantity=quantity,
+        )
+
+    def _evaluate_pyramid(self, index: int):
+        trade = self.active
+        config = self.config.pyramiding
+        if trade is None or not config.enabled or trade.partial_done or trade.pyramid_count >= config.max_additions or self.pyramid_pending is not None:
+            return
+        if index <= trade.entry_index or index <= 0:
+            return
+        row = self.work.iloc[index]
+        atr_value = float(self.work.iloc[index - 1]["atr"])
+        extreme = float(row["high"] if trade.direction == "LONG" else row["low"])
+        reference_entry = trade.initial_entry or trade.entry
+        reference_stop = trade.initial_stop or trade.stop
+        if pyramid_trigger_reached(trade.direction, reference_entry, reference_stop, extreme, atr_value, config) and index + 1 < self.end_index:
+            self.pyramid_pending = index + 1
+
+    def _execute_pyramid(self, index: int):
+        trade = self.active
+        config = self.config.pyramiding
+        if trade is None or not config.enabled or trade.partial_done or trade.pyramid_count >= config.max_additions:
+            return
+        row = self.work.iloc[index]
+        add_price = float(row["open"])
+        if config.enabled and self.config.slippage_bps:
+            add_price *= 1 + self.config.slippage_bps / 10000 if trade.direction == "LONG" else 1 - self.config.slippage_bps / 10000
+        atr_value = float(self.work.iloc[index - 1]["atr"]) if index > 0 else 0.0
+        reference_entry = trade.initial_entry or trade.entry
+        reference_stop = trade.initial_stop or trade.stop
+        if not pyramid_trigger_reached(trade.direction, reference_entry, reference_stop, add_price, atr_value, config):
+            self.rejections["PYRAMID_TRIGGER_LOST"] += 1
+            return
+        if not self._risk_allowed(self.work.index[index]):
+            self.rejections["PYRAMID_RISK_BLOCKED"] += 1
+            return
+        quantity = pyramid_add_quantity(trade.initial_quantity, config, self.config.volume_step)
+        quantity = min(quantity, self.config.max_volume - trade.remaining)
+        if quantity < self.config.min_volume:
+            self.rejections["PYRAMID_INVALID_VOLUME"] += 1
+            return
+        risk_pct = self.tracker.risk_percent(use_slow_scale=self.config.filters.use_slow_scale_risk)
+        risk_quantity = calculate_position_size(
+            self.equity,
+            add_price,
+            trade.initial_stop,
+            risk_pct,
+            self.config.contract_size,
+            self.config.volume_step,
+            self.config.min_volume,
+            self.config.max_volume,
+            self.config.fee_bps,
+            self.config.slippage_bps,
+        )
+        quantity = min(quantity, risk_quantity)
+        if quantity < self.config.min_volume or trade.remaining + quantity > self.config.max_volume + 1e-12:
+            self.rejections["PYRAMID_RISK_BLOCKED"] += 1
+            return
+        average = weighted_entry(trade.entry, trade.remaining, add_price, quantity)
+        entry_before = trade.entry
+        total = trade.remaining + quantity
+        trade.entry = average
+        trade.quantity = total
+        trade.remaining = total
+        trade.stop = average
+        trade.target = average + _sign(trade.direction) * trade.target_offset
+        trade.pyramid_count += 1
+        self.pyramid_events.append(
+            {
+                "position_id": trade.position_id,
+                "execution_index": index,
+                "trigger_index": index - 1,
+                "entry_before": entry_before,
+                "add_price": add_price,
+                "entry_after": average,
+                "stop_after": trade.stop,
+                "added_quantity": quantity,
+                "total_quantity": total,
+            }
         )
 
     def _append_curve(self, index: int):
@@ -347,9 +448,16 @@ class BacktestEngine:
 
     def run(self) -> dict:
         for index in range(self.start_index, self.end_index):
+            if self.active is not None and self.pyramid_pending == index:
+                self._execute_pyramid(index)
+                self.pyramid_pending = None
             closed = self._manage_active(index) if self.active is not None else False
+            if self.active is None:
+                self.pyramid_pending = None
             if not closed and self.active is None:
                 self._open_signal(index)
+            if self.active is not None and self.active.entry_index < index:
+                self._evaluate_pyramid(index)
             self._append_curve(index)
         if self.active is not None:
             last_index = self.end_index - 1
@@ -359,6 +467,7 @@ class BacktestEngine:
         equity_curve = pd.DataFrame(self.curve).set_index("time") if self.curve else pd.DataFrame()
         return {
             "trades": self.trades,
+            "pyramid_events": self.pyramid_events,
             "metrics": summarize_trades(self.trades, self.config.initial_equity, equity_curve),
             "equity_curve": equity_curve,
             "rejections": dict(self.rejections),
@@ -401,6 +510,7 @@ def walk_forward(
                 "end": str(result["end"]),
                 "metrics": result["metrics"],
                 "trades": result["trades"],
+                "pyramid_events": result["pyramid_events"],
                 "rejections": result["rejections"],
             }
         )
@@ -409,7 +519,7 @@ def walk_forward(
 
 def aggregate_walk_forward(results: list[dict]) -> dict:
     if not results:
-        return {"folds": 0, "trades": 0, "profit_factor": 0.0, "max_drawdown_pct": 0.0}
+        return {"folds": 0, "trades": 0, "profit_factor": 0.0, "max_drawdown_pct": 0.0, "sharpe": 0.0}
     metrics = [result["metrics"] for result in results]
     trades = [trade for result in results for trade in result["trades"]]
     pooled = summarize_trades(trades, 10000.0) if trades else {"profit_factor": 0.0, "max_drawdown_pct": 0.0}
@@ -422,4 +532,5 @@ def aggregate_walk_forward(results: list[dict]) -> dict:
         "max_drawdown_pct": max(item["max_drawdown_pct"] for item in metrics),
         "win_rate_pct": float(np.mean([item["win_rate_pct"] for item in metrics])),
         "expectancy_usdt": float(np.mean([item["expectancy_usdt"] for item in metrics])),
+        "sharpe": float(np.mean([item.get("sharpe", 0.0) for item in metrics])),
     }

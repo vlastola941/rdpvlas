@@ -5,6 +5,17 @@ from dataclasses import dataclass
 
 
 @dataclass(frozen=True)
+class AntiTiltConfig:
+    enabled: bool = False
+    loss_streak: int = 3
+    risk_multiplier: float = 0.5
+
+    def __post_init__(self):
+        if self.loss_streak < 1 or not 0 < self.risk_multiplier <= 1:
+            raise ValueError("invalid anti-tilt configuration")
+
+
+@dataclass(frozen=True)
 class SlowScaleConfig:
     base_risk_pct: float = 1.0
     reduced_risk_pct: float = 0.5
@@ -66,13 +77,16 @@ def calculate_position_size(
 
 
 class RiskTracker:
-    def __init__(self, config: SlowScaleConfig, initial_equity: float):
+    def __init__(self, config: SlowScaleConfig, initial_equity: float, anti_tilt: AntiTiltConfig | None = None):
         if initial_equity <= 0:
             raise ValueError("initial equity must be positive")
         self.config = config
+        self.anti_tilt = anti_tilt or AntiTiltConfig()
         self.initial_equity = float(initial_equity)
         self.equity = float(initial_equity)
         self.consecutive_wins = 0
+        self.consecutive_losses = 0
+        self.anti_tilt_active = False
 
     def sync_equity(self, equity: float):
         if equity <= 0:
@@ -82,8 +96,18 @@ class RiskTracker:
     def register_round_trip(self, pnl: float):
         if pnl > 0:
             self.consecutive_wins += 1
+            self.consecutive_losses = 0
+            self.anti_tilt_active = False
         elif pnl < 0:
             self.consecutive_wins = 0
+            self.consecutive_losses += 1
+            if self.anti_tilt.enabled and self.consecutive_losses >= self.anti_tilt.loss_streak:
+                self.anti_tilt_active = True
+        else:
+            self.consecutive_wins = 0
 
-    def risk_percent(self) -> float:
-        return scaled_risk_percent(self.consecutive_wins, self.equity, self.initial_equity, self.config)
+    def risk_percent(self, use_slow_scale: bool = True) -> float:
+        risk = scaled_risk_percent(self.consecutive_wins, self.equity, self.initial_equity, self.config) if use_slow_scale else self.config.base_risk_pct
+        if self.anti_tilt_active:
+            risk *= self.anti_tilt.risk_multiplier
+        return risk

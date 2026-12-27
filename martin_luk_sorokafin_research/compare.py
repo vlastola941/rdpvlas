@@ -20,6 +20,7 @@ FILTER_FLAGS = (
     "use_volume_confirmation",
     "use_utad_fakeout",
     "use_option_levels",
+    "use_closing_range",
 )
 
 
@@ -29,12 +30,31 @@ def filters_with(base: HybridFilterConfig, **changes) -> HybridFilterConfig:
     return replace(base, **values)
 
 
+def tweak_combination_configs(base: BacktestConfig) -> dict[str, BacktestConfig]:
+    output = {}
+    for mask in range(8):
+        selected = [name for bit, name in ((1, "anti_tilt"), (2, "closing_range"), (4, "pyramiding")) if mask & bit]
+        name = "baseline" if not selected else "+".join(selected)
+        output[name] = replace(
+            base,
+            filters=filters_with(base.filters, use_closing_range="closing_range" in selected),
+            anti_tilt=replace(base.anti_tilt, enabled="anti_tilt" in selected),
+            pyramiding=replace(base.pyramiding, enabled="pyramiding" in selected),
+        )
+    return output
+
+
 def variant_configs(base: BacktestConfig) -> dict[str, BacktestConfig]:
     clean = filters_with(base.filters)
+    clean_base = replace(
+        base,
+        anti_tilt=replace(base.anti_tilt, enabled=False),
+        pyramiding=replace(base.pyramiding, enabled=False),
+    )
     variants = {
-        "clean_cube": replace(base, models=("cube",), filters=clean),
-        "clean_liquidity": replace(base, models=("liquidity",), filters=clean),
-        "clean_combined": replace(base, models=("cube", "liquidity"), filters=clean),
+        "clean_cube": replace(clean_base, models=("cube",), filters=clean),
+        "clean_liquidity": replace(clean_base, models=("liquidity",), filters=clean),
+        "clean_combined": replace(clean_base, models=("cube", "liquidity"), filters=clean),
     }
     individual = {
         "clustered_ema": {"use_clustered_ema": True},
@@ -46,9 +66,9 @@ def variant_configs(base: BacktestConfig) -> dict[str, BacktestConfig]:
         "option_levels": {"use_option_levels": True},
     }
     for name, changes in individual.items():
-        variants[name] = replace(base, filters=filters_with(base.filters, **changes))
+        variants[name] = replace(clean_base, filters=filters_with(base.filters, **changes))
     variants["all_core"] = replace(
-        base,
+        clean_base,
         filters=filters_with(
             base.filters,
             use_clustered_ema=True,
@@ -58,7 +78,7 @@ def variant_configs(base: BacktestConfig) -> dict[str, BacktestConfig]:
         ),
     )
     variants["all_filters"] = replace(
-        base,
+        clean_base,
         filters=filters_with(
             base.filters,
             use_clustered_ema=True,
@@ -70,6 +90,9 @@ def variant_configs(base: BacktestConfig) -> dict[str, BacktestConfig]:
             use_option_levels=True,
         ),
     )
+    for name, config in tweak_combination_configs(base).items():
+        if name != "baseline":
+            variants[name] = config
     return variants
 
 
@@ -78,10 +101,12 @@ def compare_variants(
     base_config: BacktestConfig | None = None,
     folds: int = 3,
     option_levels=None,
+    variants: dict[str, BacktestConfig] | None = None,
 ) -> list[dict]:
     base_config = base_config or BacktestConfig()
     rows = []
-    for name, config in variant_configs(base_config).items():
+    configurations = variants if variants is not None else variant_configs(base_config)
+    for name, config in configurations.items():
         for result in walk_forward(frame, config, folds, option_levels):
             rows.append({"variant": name, **result})
     return rows
@@ -92,7 +117,7 @@ def summarize_comparison(rows: list[dict]) -> list[dict]:
     for row in rows:
         grouped.setdefault(row["variant"], []).append(row)
     summaries = {name: aggregate_walk_forward(items) for name, items in grouped.items()}
-    baseline = summaries.get("clean_combined", {"trades": 0, "profit_factor": 0.0, "max_drawdown_pct": 0.0})
+    baseline = summaries.get("clean_combined") or summaries.get("baseline") or {"trades": 0, "profit_factor": 0.0, "max_drawdown_pct": 0.0}
     output = []
     for name, metrics in summaries.items():
         comparable = baseline.get("trades", 0) > 0 and metrics.get("trades", 0) > 0
@@ -148,6 +173,7 @@ def main(argv: list[str] | None = None):
     parser.add_argument("--synthetic-smoke", action="store_true", help="use deterministic synthetic OHLC, not market data")
     parser.add_argument("--periods", type=int, default=600)
     parser.add_argument("--seed", type=int, default=0)
+    parser.add_argument("--tweaks-only", action="store_true", help="run only the eight anti-tilt/closing-range/pyramiding combinations")
     args = parser.parse_args(argv)
     if args.synthetic_smoke:
         frame = synthetic_frame(args.periods, args.seed)
@@ -162,7 +188,8 @@ def main(argv: list[str] | None = None):
         frame = frame.set_index(time_column).sort_index()
     config = BacktestConfig(symbol=args.symbol, filters=HybridFilterConfig(symbol=args.symbol))
     levels = _read_option_levels(args.option_levels)
-    rows = compare_variants(frame, config, args.folds, levels)
+    variants = tweak_combination_configs(config) if args.tweaks_only else None
+    rows = compare_variants(frame, config, args.folds, levels, variants=variants)
     summary = summarize_comparison(rows)
     output = Path(args.output)
     output.parent.mkdir(parents=True, exist_ok=True)
