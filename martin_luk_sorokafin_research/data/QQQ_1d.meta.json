@@ -1,0 +1,14 @@
+{
+  "ticker": "QQQ",
+  "source": "Yahoo Finance chart API (query2.finance.yahoo.com)",
+  "url": "https://query2.finance.yahoo.com/v8/finance/chart/QQQ?period1=1420070400&period2=1798387200&interval=1d&events=history&includeAdjustedClose=true",
+  "retrieved_at": "2026-12-27T14:15:45.182087+00:00",
+  "interval": "1d",
+  "start": "2015-01-02T14:30:00Z",
+  "end": "2026-12-24T14:30:00Z",
+  "rows": 3013,
+  "adjusted": true,
+  "adjustment": "Yahoo adjclose / raw close ratio applied to open, high, low and close; no separate dividend cash flows",
+  "sha256": "642f32683b1aa950fb34328c4e6d49d9d30d2a23e2fd961aa5bfcd442dafcab8",
+  "notes": "Fixed adjusted OHLCV cache for reproducible offline research. Yahoo adjclose values can be revised between requests; use this cache for exact fold comparisons. Use --raw-prices for an unadjusted sensitivity run."
+}

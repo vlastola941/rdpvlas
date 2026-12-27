@@ -5,6 +5,17 @@ from dataclasses import dataclass
 
 
 @dataclass(frozen=True)
+class AntiTiltConfig:
+    enabled: bool = False
+    loss_streak: int = 3
+    risk_multiplier: float = 0.5
+
+    def __post_init__(self):
+        if self.loss_streak < 1 or not 0 < self.risk_multiplier <= 1:
+            raise ValueError("invalid anti-tilt configuration")
+
+
+@dataclass(frozen=True)
 class SlowScaleConfig:
     base_risk_pct: float = 1.0
     reduced_risk_pct: float = 0.5
@@ -44,16 +55,17 @@ def calculate_position_size(
     max_volume: float = 100.0,
     fee_bps: float = 0.0,
     slippage_bps: float = 0.0,
+    spread_bps: float = 0.0,
 ) -> float:
     if min(equity, entry_price, stop_price, risk_percent, contract_size, volume_step, min_volume) <= 0:
         return 0.0
-    if max_volume < min_volume or fee_bps < 0 or slippage_bps < 0:
+    if max_volume < min_volume or min(fee_bps, slippage_bps, spread_bps) < 0:
         return 0.0
     stop_distance = abs(entry_price - stop_price)
     if stop_distance <= 0:
         return 0.0
     notional = entry_price * contract_size
-    estimated_cost = stop_distance * contract_size + 2 * notional * (fee_bps + slippage_bps) / 10000
+    estimated_cost = stop_distance * contract_size + 2 * notional * (fee_bps + slippage_bps + spread_bps) / 10000
     if estimated_cost <= 0:
         return 0.0
     requested = equity * risk_percent / 100.0 / estimated_cost
@@ -66,13 +78,16 @@ def calculate_position_size(
 
 
 class RiskTracker:
-    def __init__(self, config: SlowScaleConfig, initial_equity: float):
+    def __init__(self, config: SlowScaleConfig, initial_equity: float, anti_tilt: AntiTiltConfig | None = None):
         if initial_equity <= 0:
             raise ValueError("initial equity must be positive")
         self.config = config
+        self.anti_tilt = anti_tilt or AntiTiltConfig()
         self.initial_equity = float(initial_equity)
         self.equity = float(initial_equity)
         self.consecutive_wins = 0
+        self.consecutive_losses = 0
+        self.anti_tilt_active = False
 
     def sync_equity(self, equity: float):
         if equity <= 0:
@@ -82,8 +97,18 @@ class RiskTracker:
     def register_round_trip(self, pnl: float):
         if pnl > 0:
             self.consecutive_wins += 1
+            self.consecutive_losses = 0
+            self.anti_tilt_active = False
         elif pnl < 0:
             self.consecutive_wins = 0
+            self.consecutive_losses += 1
+            if self.anti_tilt.enabled and self.consecutive_losses >= self.anti_tilt.loss_streak:
+                self.anti_tilt_active = True
+        else:
+            self.consecutive_wins = 0
 
-    def risk_percent(self) -> float:
-        return scaled_risk_percent(self.consecutive_wins, self.equity, self.initial_equity, self.config)
+    def risk_percent(self, use_slow_scale: bool = True) -> float:
+        risk = scaled_risk_percent(self.consecutive_wins, self.equity, self.initial_equity, self.config) if use_slow_scale else self.config.base_risk_pct
+        if self.anti_tilt_active:
+            risk *= self.anti_tilt.risk_multiplier
+        return risk
