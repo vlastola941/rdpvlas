@@ -267,8 +267,8 @@ def in_active_window(dt: datetime, scenario: str) -> bool:
     return 8 * 60 <= minute <= 20 * 60 + 59
 
 
-def holding_window_is_contiguous(bars: list[Bar], t: int) -> bool:
-    end = t + MAX_HOLD
+def holding_window_is_contiguous(bars: list[Bar], t: int, max_hold: int = MAX_HOLD) -> bool:
+    end = t + max_hold
     if end >= len(bars):
         return False
     return all(
@@ -330,6 +330,7 @@ def execute_trade(
     direction: int,
     scenario: str,
     target: float | None = None,
+    max_hold: int = MAX_HOLD,
 ) -> Trade | None:
     entry_bar = bars[t + 1]
     entry = float(entry_bar.open)
@@ -339,10 +340,10 @@ def execute_trade(
     stop = entry - direction * risk
     if target is not None and direction * (target - entry) <= 0:
         return None
-    exit_idx = t + MAX_HOLD
-    exit_price = float(bars[t + MAX_HOLD].close)
+    exit_idx = t + max_hold
+    exit_price = float(bars[t + max_hold].close)
     reason = "TIME"
-    for j in range(t + 1, t + MAX_HOLD + 1):
+    for j in range(t + 1, t + max_hold + 1):
         if direction == 1:
             if bars[j].low <= stop:
                 exit_idx = j
